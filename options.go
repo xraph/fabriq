@@ -191,6 +191,14 @@ func WithClock(now func() time.Time) Option {
 	}
 }
 
+// WithActions registers an ActionRegistry on the command executor for
+// ExecAction, SimulateAction, and MCP tool export.
+func WithActions(ar *command.ActionRegistry) Option {
+	return func(s *settings) {
+		s.executorOptions = append(s.executorOptions, command.WithActions(ar))
+	}
+}
+
 // WithEncryptor sets the field encryptor used for blob_source credentials.
 func WithEncryptor(e crypto.Encryptor) Option {
 	return func(s *settings) { s.encryptor = e }

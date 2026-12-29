@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"reflect"
 	"sort"
@@ -73,7 +74,7 @@ func NewWorld(reg *registry.Registry) *World {
 	rel := &FakeRelational{reg: reg, db: db}
 	return &World{
 		Registry:    reg,
-		Store:       &FakeStore{db: db},
+		Store:       &FakeStore{db: db, idem: map[string]command.IdempotencyRecord{}},
 		Rel:         rel,
 		Graph:       NewFakeGraph(reg, rel),
 		Search:      NewFakeSearch(reg),
@@ -132,6 +133,7 @@ type FakeStore struct {
 	db           *memdb
 	mu           sync.Mutex
 	outbox       []event.Envelope
+	idem         map[string]command.IdempotencyRecord
 	failOnOutbox func() error
 }
 
@@ -165,7 +167,12 @@ func (s *FakeStore) InTenantTx(ctx context.Context, fn func(ctx context.Context,
 	stage := s.db.clone()
 	s.db.mu.RUnlock()
 
-	tx := &fakeTx{store: s, tenantID: tid, stage: stage}
+	idemStage := maps.Clone(s.idem)
+	if idemStage == nil {
+		idemStage = map[string]command.IdempotencyRecord{}
+	}
+
+	tx := &fakeTx{store: s, tenantID: tid, stage: stage, idem: idemStage}
 	if err := fn(ctx, tx); err != nil {
 		return err // staged copy dropped = rollback
 	}
@@ -173,6 +180,7 @@ func (s *FakeStore) InTenantTx(ctx context.Context, fn func(ctx context.Context,
 	s.db.mu.Lock()
 	s.db.rows = stage
 	s.db.mu.Unlock()
+	s.idem = tx.idem
 	s.outbox = append(s.outbox, tx.outbox...)
 	return nil
 }
@@ -181,11 +189,35 @@ type fakeTx struct {
 	store    *FakeStore
 	tenantID string
 	stage    map[string]map[string]map[string]memRow
+	idem     map[string]command.IdempotencyRecord
 	outbox   []event.Envelope
 }
 
+var (
+	_ command.RowReaderTx   = (*fakeTx)(nil)
+	_ command.IdempotencyTx = (*fakeTx)(nil)
+)
+
 func (t *fakeTx) CurrentVersion(_ context.Context, ent *registry.Entity, aggID string) (int64, error) {
 	return t.stage[t.tenantID][ent.Spec.Name][aggID].version, nil
+}
+
+func (t *fakeTx) CurrentRow(_ context.Context, ent *registry.Entity, aggID string) (map[string]any, error) {
+	row, ok := t.stage[t.tenantID][ent.Spec.Name][aggID]
+	if !ok {
+		return nil, nil
+	}
+	return maps.Clone(row.vals), nil
+}
+
+func (t *fakeTx) LookupIdempotency(_ context.Context, key string) (command.IdempotencyRecord, bool, error) {
+	rec, ok := t.idem[t.tenantID+"/"+key]
+	return rec, ok, nil
+}
+
+func (t *fakeTx) RecordIdempotency(_ context.Context, rec command.IdempotencyRecord) error {
+	t.idem[t.tenantID+"/"+rec.Key] = rec
+	return nil
 }
 
 func (t *fakeTx) ApplyChange(ctx context.Context, ent *registry.Entity, op command.Op, aggID string, version int64, vals map[string]any) error {

@@ -2,6 +2,7 @@ package forgeext
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -236,7 +237,7 @@ func distillHandler(_ context.Context, sw *distillSweeper) func(string, event.En
 		if spec == nil {
 			return nil
 		}
-		if spec.Text == nil && len(spec.SourceFields) > 0 && !env.TouchesAny(distillRelevantFields(spec)) {
+		if !strings.HasSuffix(env.Type, ".deleted") && spec.Text == nil && len(spec.SourceFields) > 0 && !env.TouchesAny(distillRelevantFields(spec)) {
 			return nil
 		}
 		sw.MarkAndSchedule(env)

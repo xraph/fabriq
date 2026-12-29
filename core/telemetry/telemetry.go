@@ -171,7 +171,7 @@ func Classify(err error) string {
 		return ResultOK
 	case errors.Is(err, fabriqerr.ErrNotFound):
 		return ResultNotFound
-	case errors.Is(err, fabriqerr.ErrVersionConflict):
+	case errors.Is(err, fabriqerr.ErrVersionConflict), errors.Is(err, fabriqerr.ErrConflict):
 		return ResultConflict
 	default:
 		return ResultError

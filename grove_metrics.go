@@ -28,6 +28,7 @@ var systemTables = []string{
 	"fabriq_aggregate_tombstones",
 	"fabriq_analytics_applied", "fabriq_analytics_events", "fabriq_analytics_events_default", "fabriq_analytics_facts",
 	"fabriq_api_key",
+	"fabriq_command_idempotency",
 	"fabriq_crdt_docs", "fabriq_crdt_segments", "fabriq_crdt_snapshots", "fabriq_crdt_updates",
 	"fabriq_dynamic_entity", "fabriq_embeddings", "fabriq_geometries",
 	"fabriq_insights_events", "fabriq_insights_facts", "fabriq_insights_rollup_state",

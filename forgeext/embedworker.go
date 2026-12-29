@@ -3,6 +3,7 @@ package forgeext
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -84,7 +85,7 @@ func embedHandler(ctx context.Context, ix *agent.Indexer, m *metrics.Metrics) fu
 			}
 			return nil
 		}
-		if spec.Text == nil && len(spec.Fields) > 0 && !env.TouchesAny(spec.Fields) {
+		if !strings.HasSuffix(env.Type, ".deleted") && spec.Text == nil && len(spec.Fields) > 0 && !env.TouchesAny(spec.Fields) {
 			// Partial update did not touch any embedded field.
 			if m != nil {
 				m.EmbedEventsTotal.Inc()

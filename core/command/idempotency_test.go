@@ -7,6 +7,7 @@ import (
 
 	"github.com/xraph/fabriq/core/command"
 	"github.com/xraph/fabriq/core/fabriqerr"
+	"github.com/xraph/fabriq/core/telemetry"
 	"github.com/xraph/fabriq/core/tenant"
 )
 
@@ -136,5 +137,12 @@ func TestIdempotency_FailsWhenTxDoesNotImplementIdempotencyTx(t *testing.T) {
 	})
 	if !errors.Is(err, fabriqerr.ErrStoreNotConfigured) {
 		t.Fatalf("want ErrStoreNotConfigured, got %v", err)
+	}
+}
+
+func TestIdempotencyConflictError_ClassifiesAsConflict(t *testing.T) {
+	err := &command.IdempotencyConflictError{Key: "k"}
+	if got := telemetry.Classify(err); got != telemetry.ResultConflict {
+		t.Fatalf("telemetry.Classify(IdempotencyConflictError) = %q, want %q", got, telemetry.ResultConflict)
 	}
 }
