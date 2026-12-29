@@ -42,6 +42,12 @@ func (t *storeTx) CurrentVersion(ctx context.Context, ent *registry.Entity, aggI
 	return rows[0].Version, nil
 }
 
+// CurrentRow reads and row-locks the stored aggregate row for OpPatch merges
+// and dry-run simulation snapshots. Returns (nil, nil) when the row is absent.
+func (t *storeTx) CurrentRow(ctx context.Context, ent *registry.Entity, aggID string) (map[string]any, error) {
+	return currentRow(ctx, ptxRunner{ptx: t.ptx}, ent, aggID)
+}
+
 // ApplyChange writes the aggregate row from the stamped column values.
 func (t *storeTx) ApplyChange(ctx context.Context, ent *registry.Entity, op command.Op, aggID string, _ int64, vals map[string]any) error {
 	switch op {

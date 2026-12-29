@@ -23,6 +23,7 @@ type Executor struct {
 	postCommit        []PostCommitHook
 	observer          telemetry.CommandObserver
 	erasureAuthorizer ErasureAuthorizer
+	actions           *ActionRegistry
 }
 
 // ExecutorOption customizes an Executor.
@@ -147,7 +148,9 @@ func (x *Executor) ExecBatch(ctx context.Context, cmds []Command) (results []Res
 				return aerr
 			}
 			results[i] = res
-			changes = append(changes, change)
+			if change.Envelope.ID != "" {
+				changes = append(changes, change)
+			}
 		}
 		return nil
 	})
@@ -173,6 +176,8 @@ func opName(op Op) string {
 		return "delete"
 	case OpUpsert:
 		return "upsert"
+	case OpPatch:
+		return "patch"
 	default:
 		return "unknown"
 	}
@@ -202,21 +207,34 @@ func batchEntity(cmds []Command) string {
 
 // resolveOp maps the command op and the stored version to the effective
 // write op and the event verb. OpUpsert becomes create (absent) or update
-// (present); every other op is unchanged.
+// (present); OpPatch becomes update; every other op is unchanged.
 func resolveOp(op Op, current int64) (eff Op, verb string) {
-	if op == OpUpsert {
+	switch op {
+	case OpUpsert:
 		if current == 0 {
 			return OpCreate, registry.VerbCreated
 		}
 		return OpUpdate, registry.VerbUpdated
+	case OpPatch:
+		return OpUpdate, registry.VerbUpdated
+	default:
+		return op, op.Verb()
 	}
-	return op, op.Verb()
 }
 
-// apply runs one prepared command inside the transaction: version check,
-// row write, exactly one outbox envelope. It returns the Change so the caller
-// can collect changes for post-commit hooks.
+// apply runs one prepared command inside the transaction: idempotency check,
+// version check, optional patch merge, row write, exactly one outbox envelope,
+// and idempotency recording. It returns the Change so the caller can collect
+// changes for post-commit hooks (zero Change on idempotent replay).
 func (x *Executor) apply(ctx context.Context, tx Tx, p *preparedCommand) (Result, Change, error) {
+	idem, cached, hit, ierr := checkIdempotency(ctx, tx, p)
+	if ierr != nil {
+		return Result{}, Change{}, ierr
+	}
+	if hit {
+		return cached, Change{}, nil
+	}
+
 	if retention, ok := tx.(ErasureTx); ok {
 		if fenceErr := retention.FenceAggregate(ctx, p.entity, p.aggID); fenceErr != nil {
 			return Result{}, Change{}, fenceErr
@@ -232,17 +250,28 @@ func (x *Executor) apply(ctx context.Context, tx Tx, p *preparedCommand) (Result
 	next := current + 1
 	op, verb := resolveOp(p.cmd.Op, current)
 
-	vals := p.stampedValues(next)
+	var vals map[string]any
+	var changedFields []string
+	if p.cmd.Op == OpPatch {
+		merged, changed, merr := mergePatchInTx(ctx, tx, p)
+		if merr != nil {
+			return Result{}, Change{}, merr
+		}
+		vals = stampRow(p, merged, next)
+		changedFields = changed
+	} else {
+		vals = p.stampedValues(next)
+	}
 	if aErr := tx.ApplyChange(ctx, p.entity, op, p.aggID, next, vals); aErr != nil {
 		return Result{}, Change{}, aErr
 	}
 
-	env, err := newEnvelope(p, next, vals, verb, x.now(), x.traceparent(ctx))
+	env, err := newEnvelope(p, next, vals, verb, x.now(), x.traceparent(ctx), changedFields)
 	if err != nil {
 		return Result{}, Change{}, err
 	}
-	if err := tx.AppendOutbox(ctx, env); err != nil {
-		return Result{}, Change{}, err
+	if aerr := tx.AppendOutbox(ctx, env); aerr != nil {
+		return Result{}, Change{}, aerr
 	}
 
 	change := Change{Entity: p.entity, Op: op, Envelope: env}
@@ -250,13 +279,26 @@ func (x *Executor) apply(ctx context.Context, tx Tx, p *preparedCommand) (Result
 	// Lifecycle hooks run in-transaction after the change is staged: they may
 	// participate (write atomically via tx) or veto (an error rolls the whole
 	// transaction back). They fire in order; the first error short-circuits.
-	if len(x.hooks) > 0 {
-		for _, h := range x.hooks {
-			if err := h.OnChange(ctx, tx, change); err != nil {
-				return Result{}, Change{}, fmt.Errorf("fabriq: lifecycle hook: %w", err)
-			}
+	for _, h := range x.hooks {
+		if herr := h.OnChange(ctx, tx, change); herr != nil {
+			return Result{}, Change{}, fmt.Errorf("fabriq: lifecycle hook: %w", herr)
 		}
 	}
 
-	return Result{AggID: p.aggID, Version: next, EventID: env.ID}, change, nil
+	res := Result{
+		AggID:    p.aggID,
+		Version:  next,
+		EventID:  env.ID,
+		Bookmark: EncodeBookmark(Bookmark{TenantID: p.tenantID, EventID: env.ID, Version: next}),
+	}
+	if idem != nil {
+		if rerr := idem.RecordIdempotency(ctx, IdempotencyRecord{
+			Key:         p.cmd.IdempotencyKey,
+			PayloadHash: p.payloadHash,
+			Result:      res,
+		}); rerr != nil {
+			return Result{}, Change{}, rerr
+		}
+	}
+	return res, change, nil
 }

@@ -12,7 +12,7 @@ func checkVersion(p *preparedCommand, current int64) error {
 				Aggregate: p.entity.Spec.Name, AggID: p.aggID, Expected: 0, Actual: current,
 			}
 		}
-	case OpUpdate, OpDelete:
+	case OpUpdate, OpDelete, OpPatch:
 		if current == 0 {
 			return &fabriqerr.NotFoundError{Entity: p.entity.Spec.Name, ID: p.aggID}
 		}

@@ -75,9 +75,17 @@ func embedHandler(ctx context.Context, ix *agent.Indexer, m *metrics.Metrics) fu
 			}
 			return nil
 		}
-		if !ix.Embeds(env.Aggregate) {
+		spec := ix.EmbedSpecFor(env.Aggregate)
+		if spec == nil {
 			// Not an embeddable entity: IndexEvent would skip it. No span,
 			// so the stream's other traffic mints no traces here.
+			if m != nil {
+				m.EmbedEventsTotal.Inc()
+			}
+			return nil
+		}
+		if spec.Text == nil && len(spec.Fields) > 0 && !env.TouchesAny(spec.Fields) {
+			// Partial update did not touch any embedded field.
 			if m != nil {
 				m.EmbedEventsTotal.Inc()
 			}

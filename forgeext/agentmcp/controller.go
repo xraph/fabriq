@@ -30,7 +30,7 @@ func (c *mcpController) handle(ctx forge.Context) error {
 	if err != nil {
 		return forge.BadRequest("read body: " + err.Error())
 	}
-	resp := Dispatch(ctx.Request().Context(), tk, body)
+	resp := DispatchWithActions(ctx.Request().Context(), tk, c.ext.cfg.Actions, c.ext.cfg.ActionExec, body)
 	ctx.Response().Header().Set("Content-Type", "application/json")
 	_, _ = ctx.Response().Write(resp)
 	return nil

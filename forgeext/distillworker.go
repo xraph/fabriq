@@ -218,12 +218,25 @@ func distillLinks(envs map[ref]event.Envelope) []trace.Link {
 // envelope per distillable aggregate and schedules a debounced sweep. Tenant-less
 // or non-distillable events are ack-skipped (returns nil). Marks lost to a crash
 // before the sweep are healed by the Phase-3 backfill reconcile.
+func distillRelevantFields(spec *registry.DistillSpec) []string {
+	fields := make([]string, 0, len(spec.SourceFields)+2*len(spec.Scopes))
+	fields = append(fields, spec.SourceFields...)
+	for _, s := range spec.Scopes {
+		fields = append(fields, s+"_id", s)
+	}
+	return fields
+}
+
 func distillHandler(_ context.Context, sw *distillSweeper) func(string, event.Envelope) error {
 	return func(_ string, env event.Envelope) error {
 		if env.TenantID == "" || env.Aggregate == "" {
 			return nil
 		}
-		if sw.d.DistillSpecFor(env.Aggregate) == nil {
+		spec := sw.d.DistillSpecFor(env.Aggregate)
+		if spec == nil {
+			return nil
+		}
+		if spec.Text == nil && len(spec.SourceFields) > 0 && !env.TouchesAny(distillRelevantFields(spec)) {
 			return nil
 		}
 		sw.MarkAndSchedule(env)
