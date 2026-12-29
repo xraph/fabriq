@@ -574,24 +574,20 @@ func (d *DataPlane) collectAllowedIDs(ctx context.Context, tenantID string, name
 	return out, nil
 }
 
-func lookupSubjectAttr(subj warden.Subject, key string) (val any, list []any, isList, ok bool) {
+func lookupSubjectAttr(subj warden.Subject, key string) (any, bool) {
 	v, exists := subj.Attributes[key]
 	if !exists || v == nil {
-		return nil, nil, false, false
+		return nil, false
 	}
-	items, sliceOK := sliceValues(v)
-	if sliceOK {
-		if len(items) == 0 {
-			return nil, nil, true, false
-		}
-		return v, items, true, true
+	if items, sliceOK := sliceValues(v); sliceOK && len(items) == 0 {
+		return nil, false
 	}
-	return v, nil, false, true
+	return v, true
 }
 
 func (d *DataPlane) subjectHasAttrFilters(subj warden.Subject) bool {
 	for _, af := range d.attrFilters {
-		if _, _, _, ok := lookupSubjectAttr(subj, af.subjectAttr); !ok {
+		if _, ok := lookupSubjectAttr(subj, af.subjectAttr); !ok {
 			return false
 		}
 	}
@@ -601,7 +597,7 @@ func (d *DataPlane) subjectHasAttrFilters(subj warden.Subject) bool {
 func (d *DataPlane) subjectAndScopeFilters(ctx context.Context, entity string, subj warden.Subject) (query.Where, bool) {
 	var out query.Where
 	for _, af := range d.attrFilters {
-		val, _, _, ok := lookupSubjectAttr(subj, af.subjectAttr)
+		val, ok := lookupSubjectAttr(subj, af.subjectAttr)
 		if !ok {
 			return nil, false
 		}
@@ -636,7 +632,7 @@ func valueMatchesAttr(want, actual any) bool {
 
 func (d *DataPlane) payloadMatchesAttrFilters(subj warden.Subject, attrs map[string]any) bool {
 	for _, af := range d.attrFilters {
-		want, _, _, ok := lookupSubjectAttr(subj, af.subjectAttr)
+		want, ok := lookupSubjectAttr(subj, af.subjectAttr)
 		if !ok {
 			return false
 		}

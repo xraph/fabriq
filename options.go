@@ -203,10 +203,3 @@ func WithActions(ar *command.ActionRegistry) Option {
 func WithEncryptor(e crypto.Encryptor) Option {
 	return func(s *settings) { s.encryptor = e }
 }
-
-// WithActions attaches an ontology ActionRegistry to the command executor.
-func WithActions(ar *command.ActionRegistry) Option {
-	return func(s *settings) {
-		s.executorOptions = append(s.executorOptions, command.WithActions(ar))
-	}
-}
