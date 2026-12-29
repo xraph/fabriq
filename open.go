@@ -18,6 +18,9 @@ import (
 	"github.com/xraph/fabriq/adapters/falkordb"
 	"github.com/xraph/fabriq/adapters/opensearch"
 	"github.com/xraph/fabriq/adapters/pganalytics"
+	"github.com/xraph/fabriq/adapters/pggraph"
+	"github.com/xraph/fabriq/adapters/pgsearch"
+	"github.com/xraph/fabriq/adapters/pgstream"
 	"github.com/xraph/fabriq/adapters/postgres"
 	"github.com/xraph/fabriq/adapters/redis"
 	"github.com/xraph/fabriq/adapters/search"
@@ -184,6 +187,7 @@ func Open(ctx context.Context, reg *registry.Registry, cfg Config, opts ...Optio
 			return nil, nil, rerr
 		}
 		stores.Redis = rd
+		stores.stream = rd
 		allOpts = append(allOpts, withTailer(rd))
 		// With a transport available, document updates fan out live. The
 		// document plane stays on the primary shard (ADR 0007 step 2).
@@ -254,6 +258,7 @@ func Open(ctx context.Context, reg *registry.Registry, cfg Config, opts ...Optio
 			return nil, nil, ferr
 		}
 		stores.Falkor = fk
+		stores.graph = fk
 		ports.Graph = fk
 	}
 
@@ -261,6 +266,8 @@ func Open(ctx context.Context, reg *registry.Registry, cfg Config, opts ...Optio
 		_ = stores.Close()
 		return nil, nil, err
 	}
+
+	allOpts = append(allOpts, wireNativeFallback(cfg, reg, stores, &ports)...)
 
 	if err := openAnalytics(ctx, cfg, reg, stores); err != nil {
 		_ = stores.Close()
@@ -429,11 +436,16 @@ type Stores struct {
 	// archiving wired when Storage is configured. The worker plane must use
 	// this instance — Postgres.Documents() mints a fresh store without the
 	// blob handle, which would silently skip history sealing on compaction.
-	Docs    *postgres.DocStore
-	Redis   *redis.Adapter
-	Falkor  *falkordb.Adapter
-	Elastic *elastic.Adapter
-	search  searchBackend
+	Docs     *postgres.DocStore
+	Redis    *redis.Adapter
+	Falkor   *falkordb.Adapter
+	Elastic  *elastic.Adapter
+	PGStream *pgstream.Adapter
+	PGGraph  *pggraph.Adapter
+	PGSearch *pgsearch.Adapter
+	stream   streamBackend
+	graph    graphBackend
+	search   searchBackend
 	// Analytics is the opt-in cross-tenant analytics sink (nil unless
 	// Config.Analytics is configured).
 	Analytics     analytics.Sink
@@ -589,8 +601,8 @@ func (s *Stores) Close() error {
 			firstErr = err
 		}
 	}
-	if s.Falkor != nil {
-		if err := s.Falkor.Close(); err != nil {
+	if backend := s.graphAdapter(); backend != nil {
+		if err := backend.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -604,8 +616,8 @@ func (s *Stores) Close() error {
 			firstErr = err
 		}
 	}
-	if s.Redis != nil {
-		if err := s.Redis.Close(); err != nil && firstErr == nil {
+	if backend := s.streamAdapter(); backend != nil {
+		if err := backend.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -673,7 +685,7 @@ func cachedState(repo projection.StateRepo, proj string) func(ctx context.Contex
 // sink, with projection_state bookkeeping and rebuild-aware dual targets.
 // Run one per worker replica (consumer groups scale without election).
 func (s *Stores) GraphEngine(reg *registry.Registry, upcasters *event.UpcasterChain) (*projection.Engine, error) {
-	if s.Redis == nil || s.Falkor == nil || (s.Postgres == nil && s.router == nil) {
+	if s.streamAdapter() == nil || s.graphAdapter() == nil || (s.Postgres == nil && s.router == nil) {
 		return nil, fmt.Errorf("fabriq: graph engine needs postgres (or a tenant catalog), redis and falkordb configured")
 	}
 	repo := s.state
@@ -681,8 +693,8 @@ func (s *Stores) GraphEngine(reg *registry.Registry, upcasters *event.UpcasterCh
 	return &projection.Engine{
 		Projection: "graph",
 		Group:      "proj:graph",
-		Source:     s.Redis,
-		Sink:       s.Falkor,
+		Source:     s.streamAdapter(),
+		Sink:       s.graphAdapter(),
 		Applier:    projection.GraphApplier(reg),
 		Upcasters:  upcasters,
 		State:      repo,
@@ -705,12 +717,12 @@ func (s *Stores) GraphEngine(reg *registry.Registry, upcasters *event.UpcasterCh
 // stream -> registry-driven applier -> analytics sink. Run one per worker
 // replica. Requires redis and a configured analytics sink.
 func (s *Stores) AnalyticsConsumer(reg *registry.Registry, upcasters *event.UpcasterChain) (*analytics.Consumer, error) {
-	if s.Redis == nil || s.Analytics == nil {
+	if s.streamAdapter() == nil || s.Analytics == nil {
 		return nil, fmt.Errorf("fabriq: analytics consumer needs redis and an analytics sink configured")
 	}
 	return &analytics.Consumer{
 		Group:     "proj:analytics",
-		Source:    s.Redis,
+		Source:    s.streamAdapter(),
 		Applier:   analytics.NewApplier(reg, analytics.WithHashSalt(s.analyticsSalt)),
 		Sink:      s.Analytics,
 		Upcasters: upcasters,
@@ -729,7 +741,7 @@ func (s *Stores) AnalyticsConsumer(reg *registry.Registry, upcasters *event.Upca
 // (static Shards or catalog-mode router), so this only fails if Redis is
 // unconfigured.
 func (s *Stores) InsightsConsumer(reg *registry.Registry) (*insights.Consumer, error) {
-	if s.Redis == nil {
+	if s.streamAdapter() == nil {
 		return nil, fmt.Errorf("fabriq: insights consumer needs redis configured")
 	}
 	router := s.router
@@ -747,7 +759,7 @@ func (s *Stores) InsightsConsumer(reg *registry.Registry) (*insights.Consumer, e
 	sink := shard.NewAnalytics(router)
 	return &insights.Consumer{
 		Group:   "proj:insights",
-		Source:  s.Redis,
+		Source:  s.streamAdapter(),
 		Applier: insights.NewApplier(reg),
 		Sink:    sink,
 	}, nil
@@ -796,13 +808,13 @@ func (s *Stores) AnalyticsReconciler(reg *registry.Registry) (*analytics.Reconci
 // GraphRebuilder assembles the blue-green rebuilder for the graph
 // projection (used by `fabriq rebuild` and tests).
 func (s *Stores) GraphRebuilder(reg *registry.Registry) (*projection.Rebuilder, error) {
-	if s.Falkor == nil || (s.Postgres == nil && s.router == nil) {
+	if s.graphAdapter() == nil || (s.Postgres == nil && s.router == nil) {
 		return nil, fmt.Errorf("fabriq: graph rebuilder needs postgres (or a tenant catalog) and falkordb configured")
 	}
 	return &projection.Rebuilder{
 		Projection: "graph",
 		State:      s.state,
-		Sink:       s.Falkor,
+		Sink:       s.graphAdapter(),
 		Applier:    projection.GraphApplier(reg),
 		Snapshot:   routingSnapshot{stores: s},
 		TargetName: registry.GraphNameVersioned,
@@ -814,7 +826,7 @@ func (s *Stores) GraphRebuilder(reg *registry.Registry) (*projection.Rebuilder, 
 // group -> registry-derived applier -> Elasticsearch sink with external
 // version gating. Run one per worker replica.
 func (s *Stores) SearchEngine(reg *registry.Registry, upcasters *event.UpcasterChain) (*projection.Engine, error) {
-	if s.Redis == nil || s.searchAdapter() == nil || (s.Postgres == nil && s.router == nil) {
+	if s.streamAdapter() == nil || s.searchAdapter() == nil || (s.Postgres == nil && s.router == nil) {
 		return nil, fmt.Errorf("fabriq: search engine needs postgres (or a tenant catalog), redis and a search backend configured")
 	}
 	repo := s.state
@@ -822,7 +834,7 @@ func (s *Stores) SearchEngine(reg *registry.Registry, upcasters *event.UpcasterC
 	return &projection.Engine{
 		Projection: "search",
 		Group:      "proj:search",
-		Source:     s.Redis,
+		Source:     s.streamAdapter(),
 		Sink:       s.searchAdapter(),
 		Applier:    projection.SearchApplier(reg),
 		Upcasters:  upcasters,
@@ -862,7 +874,7 @@ func (s *Stores) SearchRebuilder(reg *registry.Registry) (*projection.Rebuilder,
 // GraphReconciler assembles drift detection + repair for the graph
 // projection.
 func (s *Stores) GraphReconciler(reg *registry.Registry) (*projection.Reconciler, error) {
-	if s.Falkor == nil || (s.Postgres == nil && s.router == nil) {
+	if s.graphAdapter() == nil || (s.Postgres == nil && s.router == nil) {
 		return nil, fmt.Errorf("fabriq: graph reconciler needs postgres (or a tenant catalog) and falkordb configured")
 	}
 	return &projection.Reconciler{
@@ -870,7 +882,7 @@ func (s *Stores) GraphReconciler(reg *registry.Registry) (*projection.Reconciler
 		Registry:   reg,
 		Include:    func(ent *registry.Entity) bool { return ent.Spec.GraphNode != "" },
 		Truth:      s.truthVersions, // tenant-routed to the owning shard
-		Projected:  s.Falkor.AggregateVersions,
+		Projected:  s.graphAdapter().AggregateVersions,
 		Repair:     s.repair, // synthetic event lands on the tenant's shard outbox
 	}, nil
 }
@@ -1024,6 +1036,135 @@ func (s *Stores) searchAdapter() searchBackend {
 		return s.Elastic
 	}
 	return nil
+}
+
+// graphBackend keeps native graph engine selection private while preserving FalkorDB.
+type graphBackend interface {
+	query.GraphQuerier
+	projection.TargetSink
+	Close() error
+	Ping(context.Context) error
+	PingReadiness(context.Context) error
+	AggregateVersions(context.Context, string, *registry.Entity) (map[string]int64, error)
+}
+
+// streamBackend keeps event-stream engine selection private while preserving Redis.
+type streamBackend interface {
+	event.Publisher
+	subscribe.Tailer
+	projection.Source
+	Close() error
+	Ping(context.Context) error
+}
+
+// wireNativeFallback attaches Postgres-native stream, graph, and search
+// adapters whenever Config.Postgres.NativeFallback is true and the
+// corresponding external engine is unset.
+func wireNativeFallback(cfg Config, reg *registry.Registry, stores *Stores, ports *Ports) []Option {
+	if !cfg.Postgres.NativeFallback {
+		return nil
+	}
+	var opts []Option
+	if cfg.Redis.Addr == "" && stores.streamAdapter() == nil {
+		var ps *pgstream.Adapter
+		if stores.Postgres != nil {
+			ps = pgstream.New(stores.Postgres.Driver())
+		} else {
+			ps = pgstream.New(nil)
+		}
+		stores.PGStream = ps
+		stores.stream = ps
+		opts = append(opts, withTailer(ps))
+	}
+	if cfg.FalkorDB.Addr == "" && stores.graphAdapter() == nil {
+		baseRes := liveGraphResolver(stores.state)
+		res := func(ctx context.Context, tenantID string) (string, error) {
+			return baseRes(ctx, tenantID)
+		}
+		var pgGraph *pggraph.Adapter
+		if stores.Postgres != nil {
+			pgGraph = pggraph.New(stores.Postgres.Driver(), reg, ports.Relational, pggraph.WithLiveTargetResolver(res))
+		} else {
+			pgGraph = pggraph.New(nil, reg, ports.Relational, pggraph.WithLiveTargetResolver(res))
+		}
+		stores.PGGraph = pgGraph
+		stores.graph = pgGraph
+		ports.Graph = pgGraph
+	}
+	if len(cfg.Elasticsearch.Addrs) == 0 && len(cfg.OpenSearch.Addrs) == 0 && stores.searchAdapter() == nil {
+		baseRes := liveSearchModelVersion(stores.state)
+		res := func(ctx context.Context, tenantID string) (int, error) {
+			return baseRes(ctx, tenantID)
+		}
+		var pgSearch *pgsearch.Adapter
+		if stores.Postgres != nil {
+			pgSearch = pgsearch.New(stores.Postgres.Driver(), reg, pgsearch.WithModelVersionResolver(res))
+		} else {
+			pgSearch = pgsearch.New(nil, reg, pgsearch.WithModelVersionResolver(res))
+		}
+		stores.PGSearch = pgSearch
+		stores.search = pgSearch
+		ports.Search = pgSearch
+	}
+	return opts
+}
+
+func (s *Stores) streamAdapter() streamBackend {
+	if s.stream != nil {
+		return s.stream
+	}
+	if s.Redis != nil {
+		return s.Redis
+	}
+	return nil
+}
+
+func (s *Stores) graphAdapter() graphBackend {
+	if s.graph != nil {
+		return s.graph
+	}
+	if s.Falkor != nil {
+		return s.Falkor
+	}
+	return nil
+}
+
+// EventPublisher returns the active event publisher (Redis or Postgres-native).
+func (s *Stores) EventPublisher() event.Publisher {
+	if a := s.streamAdapter(); a != nil {
+		return a
+	}
+	return nil
+}
+
+// EventSource returns the active event consumer source (Redis or Postgres-native).
+func (s *Stores) EventSource() projection.Source {
+	if a := s.streamAdapter(); a != nil {
+		return a
+	}
+	return nil
+}
+
+// StreamConfigured reports whether an event stream backend is available.
+func (s *Stores) StreamConfigured() bool { return s.streamAdapter() != nil }
+
+// PingStream probes the configured event stream backend.
+func (s *Stores) PingStream(ctx context.Context) error {
+	if a := s.streamAdapter(); a != nil {
+		return a.Ping(ctx)
+	}
+	return ErrStoreNotConfigured
+}
+
+// GraphConfigured reports whether a graph backend (FalkorDB or Postgres-native) is available.
+func (s *Stores) GraphConfigured() bool { return s.graphAdapter() != nil }
+
+// PingGraph probes the configured graph backend for readiness.
+func (s *Stores) PingGraph(ctx context.Context) error {
+	if a := s.graphAdapter(); a != nil {
+		return a.PingReadiness(ctx)
+	}
+	return ErrStoreNotConfigured
 }
 
 // SearchConfigured reports whether either native search backend is available.
