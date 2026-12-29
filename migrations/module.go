@@ -72,6 +72,7 @@ func Group() *migrate.Group {
 			migration0036AggregateRetention,
 			migration0037PgNativePlanes,
 			migration0038CommandIdempotency,
+			migration0039HistoryAndBranches,
 		)
 	})
 	return group
