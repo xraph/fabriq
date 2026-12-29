@@ -75,7 +75,7 @@ reg.MustRegister(registry.EntitySpec{
 
 For unit tests, `core/agent/agenttest` ships `NewBrain(reg)`, a zero-external-dependency in-memory stack with `LexicalEmbedder`, `StructuralSummarizer`, `PolicyGuard`, and `WriteAndSync`.
 
-To connect OpenAI, Ollama, vLLM, or LiteLLM, use `adapters/openai` (stdlib only, no extra SDK). On `fabriq dev` and `fabriq serve`, setting `FABRIQ_OPENAI_EMBED_MODEL` or `FABRIQ_OPENAI_MODEL` (plus optional `FABRIQ_OPENAI_BASE_URL`, `FABRIQ_OPENAI_API_KEY`, and `FABRIQ_OPENAI_DIMS`, defaulting to 768) wires `forgeext.WithEmbedder`, `forgeext.WithSummarizer`, and `adminapi.WithEmbedder` automatically.
+To connect OpenAI, Ollama, vLLM, or LiteLLM, use `adapters/openai` (stdlib only, no extra SDK). On `fabriq dev` and `fabriq serve`, setting `FABRIQ_OPENAI_EMBED_MODEL` or `FABRIQ_OPENAI_MODEL` (plus optional `FABRIQ_OPENAI_BASE_URL`, `FABRIQ_OPENAI_API_KEY`, and `FABRIQ_OPENAI_DIMS`, defaulting to 768) wires `forgeext.WithEmbedder`, `forgeext.WithSummarizer`, and `adminapi.WithEmbedder` automatically. For local Ollama runs without OpenAI vars, set `FABRIQ_OLLAMA_EMBED_MODEL` or `FABRIQ_OLLAMA_MODEL` (defaulting `FABRIQ_OLLAMA_BASE_URL` to `http://localhost:11434/v1` and `FABRIQ_OLLAMA_DIMS` to 768); `FABRIQ_OPENAI_*` wins when both are set.
 
 Inspect your setup from the CLI:
 

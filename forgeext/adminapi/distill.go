@@ -128,7 +128,34 @@ func (c *adminController) registerDistillRoutes(r forge.Router) error {
 		forge.WithSummary("Resolve a ContentHash (exact) or 16-hex SemHash (nearest neighbors)"),
 		forge.WithTags("Fabriq", "Admin"),
 	}, routeOpts...)
-	return r.GET(base+"/distill/resolve/:hash", c.handleDistillResolve, resolveOpts...)
+	if err := r.GET(base+"/distill/resolve/:hash", c.handleDistillResolve, resolveOpts...); err != nil {
+		return err
+	}
+
+	lensMapOpts := append([]forge.RouteOption{
+		forge.WithName("fabriq.admin.distill.lens.map"),
+		forge.WithSummary("Shadow distillation lens tree outline"),
+		forge.WithTags("Fabriq", "Admin"),
+	}, routeOpts...)
+	if err := r.GET(base+"/distill/lenses/:lens/map", c.handleDistillLensMap, lensMapOpts...); err != nil {
+		return err
+	}
+
+	lensNodeOpts := append([]forge.RouteOption{
+		forge.WithName("fabriq.admin.distill.lens.node"),
+		forge.WithSummary("Drill into one shadow lens digest node"),
+		forge.WithTags("Fabriq", "Admin"),
+	}, routeOpts...)
+	if err := r.GET(base+"/distill/lenses/:lens/node/:id", c.handleDistillLensNode, lensNodeOpts...); err != nil {
+		return err
+	}
+
+	regroundOpts := append([]forge.RouteOption{
+		forge.WithName("fabriq.admin.distill.reground"),
+		forge.WithSummary("Incremental Merkle-diff context delta from a session cursor"),
+		forge.WithTags("Fabriq", "Admin"),
+	}, routeOpts...)
+	return r.POST(base+"/distill/reground", c.handleDistillReground, regroundOpts...)
 }
 
 // buildToolkit constructs an agent.Toolkit over the resolved fabric, registry,
@@ -286,6 +313,115 @@ func (c *adminController) handleDistillNode(ctx forge.Context) error {
 		Summary:  view.Summary,
 		Children: children,
 	})
+}
+
+func (c *adminController) handleDistillLensMap(ctx forge.Context) error {
+	lens := strings.TrimSpace(ctx.Param("lens"))
+	if err := agent.ValidateLensName(lens); err != nil {
+		return forge.BadRequest(err.Error())
+	}
+	tk, err := c.buildToolkit()
+	if err != nil {
+		return forge.InternalError(err)
+	}
+	q := ctx.Request().URL.Query()
+	scope := strings.TrimSpace(q.Get("scope"))
+	var knownHashes map[string]string
+	if rawKnown := strings.TrimSpace(q.Get("knownHashes")); rawKnown != "" {
+		if uerr := json.Unmarshal([]byte(rawKnown), &knownHashes); uerr != nil {
+			return forge.BadRequest("query param 'knownHashes' must be valid JSON object: " + uerr.Error())
+		}
+	}
+	lines, mapErr := tk.MapLens(ctx.Request().Context(), lens, agent.MapRequest{
+		Scope:       scope,
+		KnownHashes: knownHashes,
+	})
+	if mapErr != nil {
+		return renderError(ctx, mapErr)
+	}
+	nodes := make([]distillNode, 0, len(lines))
+	for _, ln := range lines {
+		nodes = append(nodes, mapLineToNode(ln))
+	}
+	return ctx.JSON(http.StatusOK, distillMapResponse{
+		RootID: agent.TenantRootID(),
+		Nodes:  nodes,
+	})
+}
+
+func (c *adminController) handleDistillLensNode(ctx forge.Context) error {
+	if !c.distillConfigured() {
+		return c.distillNotConfigured(ctx)
+	}
+	lens := strings.TrimSpace(ctx.Param("lens"))
+	if err := agent.ValidateLensName(lens); err != nil {
+		return forge.BadRequest(err.Error())
+	}
+	id := strings.TrimSpace(ctx.Param("id"))
+	if id == "" {
+		return forge.BadRequest("path param 'id' is required")
+	}
+	tk, err := c.buildToolkit()
+	if err != nil {
+		return forge.InternalError(err)
+	}
+	view, digestErr := tk.DigestLens(ctx.Request().Context(), lens, id)
+	if digestErr != nil {
+		return mapDistillError(ctx, c, digestErr)
+	}
+	children := make([]distillChild, 0, len(view.Children))
+	for _, ch := range view.Children {
+		children = append(children, distillChild{
+			ID:          ch.ID,
+			Level:       ch.Level,
+			Kind:        ch.Kind,
+			Scope:       ch.Scope,
+			ChildCount:  ch.ChildCount,
+			Tokens:      ch.Tokens,
+			Summary:     ch.Summary,
+			ContentHash: ch.ContentHash,
+			SemHash:     ch.SemHash,
+		})
+	}
+	return ctx.JSON(http.StatusOK, distillNodeResponse{
+		Node:     mapLineToNode(view.Node),
+		Summary:  view.Summary,
+		Children: children,
+	})
+}
+
+type distillRegroundRequest struct {
+	Cursor string `json:"cursor,omitempty"`
+	Scope  string `json:"scope,omitempty"`
+	Budget int    `json:"budget,omitempty"`
+}
+
+func (c *adminController) handleDistillReground(ctx forge.Context) error {
+	if !c.distillConfigured() {
+		return c.distillNotConfigured(ctx)
+	}
+	var body distillRegroundRequest
+	if ctx.Request().Body != nil {
+		if decErr := json.NewDecoder(ctx.Request().Body).Decode(&body); decErr != nil {
+			return forge.BadRequest("invalid JSON body: " + decErr.Error())
+		}
+	}
+	tk, err := c.buildToolkit()
+	if err != nil {
+		return forge.InternalError(err)
+	}
+	sess, serr := tk.ResumeSession(body.Cursor)
+	if serr != nil {
+		return forge.BadRequest(serr.Error())
+	}
+	delta, rerr := sess.Reground(ctx.Request().Context(), agent.RegroundRequest{
+		Scope:  strings.TrimSpace(body.Scope),
+		Budget: body.Budget,
+	})
+	if rerr != nil {
+		return renderError(ctx, rerr)
+	}
+	return ctx.JSON(http.StatusOK, delta)
 }
 
 // mapLineToNode projects an agent.MapLine into the camelCase distillNode wire

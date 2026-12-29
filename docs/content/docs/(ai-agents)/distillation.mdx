@@ -369,15 +369,17 @@ sess := tk.NewSession()
 delta, err := sess.Reground(ctx, agent.RegroundRequest{Scope: "site-42", Budget: 2000})
 ```
 
-The same contract is exposed at `POST /api/v1/reground`, `client.reground(...)` in Python and `@fabriq-ai/client`, and `useReground(client)` in `@fabriq-ai/react`.
+The same contract is exposed at `POST /api/v1/reground`, `POST /admin/distill/reground`, `client.reground(...)` in Python and `@fabriq-ai/client`, `client.distillReground(...)` in `@fabriq-ai/admin-sdk`, and `useReground(client)` in `@fabriq-ai/react`.
 
 ## Multi-modal synthesis and playbooks
 
 You can distill content outside standard entity rows with three helpers in `core/agent`:
 
 - `Distiller.DistillDocument(ctx, doc)` distills standalone documents and links `folder` plus custom scopes.
+- `Distiller.DistillCRDTDocument(ctx, docStore, docID, title, folderID, scopes, budget)` snapshots a collaborative CRDT document from `document.Store` and routes it through `DistillDocument`.
+- `SignalsFromInsightFacts(facts, measures, zThreshold)` converts non-deleted `insights.Fact` records into sorted `QuantitativeSignal` slices ready for `Distiller.DistillQuantitativeScope`.
 - `Distiller.DistillQuantitativeScope(ctx, scopeName, scopeID, signals)` computes mean, stddev, min, max, trend delta, and z-score outliers into an `EpistemicDigest` parented to the scope.
-- `SynthesizeHistoryDiff(entity, id, revisions)` emits bi-temporal `EpistemicClaim` entries with `ValidFrom`, citations, and `SupersededBy`.
+- `SynthesizeHistoryDiff(entity, id, revisions)` and `SynthesizeHistoryRecords(entity, id, records)` emit bi-temporal `EpistemicClaim` entries with `ValidFrom`, citations, `SupersededBy`, and delete transitions; `Distiller.DistillHistoryEntity(ctx, histStore, entity, id, scopes)` persists them at `digest:0:history:<entity>:<id>`.
 - `ConsolidatePlaybooks(ctx, sum, guard, traces, minOccurrences)` groups recurring agent traces into citation-grounded `ProceduralPlaybook` entries while honoring `Guard` fail-closed.
 
 ## Blue-green shadow lenses
@@ -396,4 +398,4 @@ view, err := tk.DigestLens(ctx, "security", agent.TenantRootID())
 report, err := d.PromoteLens(ctx, "security")
 ```
 
-Shadow nodes live under `lens:<name>:*` and stay filtered out of live `Rollup`, `Map`, `Resolve`, and `Recall`. `PromoteLens` copies summary hashes, hierarchy links, and vectors into the live tree with zero extra summarizer or embedder calls, then prunes obsolete live nodes and cleans up the shadow tree.
+Shadow nodes live under `lens:<name>:*` and stay filtered out of live `Rollup`, `Map`, `Resolve`, and `Recall`. You can inspect shadow trees over the admin API at `GET /admin/distill/lenses/:lens/map` and `GET /admin/distill/lenses/:lens/node/:id`, or directly in the Distillation console plugin. `PromoteLens` copies summary hashes, hierarchy links, and vectors into the live tree with zero extra summarizer or embedder calls, then prunes obsolete live nodes and cleans up the shadow tree.

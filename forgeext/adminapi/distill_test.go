@@ -1,9 +1,11 @@
 package adminapi
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/xraph/fabriq/core/agent"
@@ -331,5 +333,107 @@ func TestDistillResolve_ExactNearAndNotConfigured(t *testing.T) {
 	defer ncResp.Body.Close()
 	if ncResp.StatusCode != http.StatusNotImplemented {
 		t.Fatalf("unconfigured resolve status = %d, want 501", ncResp.StatusCode)
+	}
+}
+
+func TestDistillLensesAndReground(t *testing.T) {
+	world := buildDistillWorld(t)
+	ctx, _ := tenant.WithTenant(context.Background(), testTenantID)
+	// Seed shadow lens nodes under lens:security:*
+	for _, n := range []struct {
+		id       string
+		level    int
+		kind     string
+		scope    string
+		ch       string
+		sh       string
+		children []string
+		parents  []string
+	}{
+		{id: "lens:security:digest:2:tenant", level: agent.LevelTenant, kind: agent.KindTenantNode, ch: "lch-root", sh: "0000000000000001", children: []string{"lens:security:digest:1:scope:category:tools"}},
+		{id: "lens:security:digest:1:scope:category:tools", level: agent.LevelScope, kind: agent.KindScopeNode, scope: "tools", ch: "lch-scope", sh: "0000000000000002", parents: []string{"lens:security:digest:2:tenant"}},
+	} {
+		row := map[string]any{
+			"id": n.id, "level": n.level, "kind": n.kind, "scope_id": n.scope,
+			"content_hash": n.ch, "sem_hash": n.sh, "child_ids": n.children, "parent_ids": n.parents,
+		}
+		ent, _ := world.Registry.Get(agent.DigestEntity)
+		m := ent.Binding.NewModel()
+		if err := ent.Binding.Populate(m, row); err != nil {
+			t.Fatal(err)
+		}
+		fab := fabriqtest.NewFabric(world)
+		if _, err := fab.Exec(ctx, command.Command{Entity: agent.DigestEntity, Op: command.OpUpsert, AggID: n.id, Payload: m}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e := fakeBackedAdminExt(t, world)
+	h := buildHandler(t, e)
+
+	// Invalid lens name -> 400.
+	if rec := doInProcess(t, h, http.MethodGet, "/admin/distill/lenses/UPPER/map", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid lens map status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doInProcess(t, h, http.MethodGet, "/admin/distill/lenses/UPPER/node/digest:2:tenant", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid lens node status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Valid lens map returns canonical stripped IDs.
+	recMap := doInProcess(t, h, http.MethodGet, "/admin/distill/lenses/security/map", nil)
+	if recMap.Code != http.StatusOK {
+		t.Fatalf("lens map status = %d, want 200; body=%s", recMap.Code, recMap.Body.String())
+	}
+	var mapGot distillMapResponse
+	if err := json.Unmarshal(recMap.Body.Bytes(), &mapGot); err != nil {
+		t.Fatal(err)
+	}
+	if len(mapGot.Nodes) != 2 || strings.HasPrefix(mapGot.Nodes[0].ID, "lens:") {
+		t.Fatalf("expected 2 stripped lens nodes, got %+v", mapGot.Nodes)
+	}
+
+	// Valid lens node drill-down returns 200 with canonical stripped child IDs; missing -> 404.
+	recNode := doInProcess(t, h, http.MethodGet, "/admin/distill/lenses/security/node/digest:2:tenant", nil)
+	if recNode.Code != http.StatusOK {
+		t.Fatalf("lens node status = %d, want 200; body=%s", recNode.Code, recNode.Body.String())
+	}
+	var nodeGot distillNodeResponse
+	if err := json.Unmarshal(recNode.Body.Bytes(), &nodeGot); err != nil {
+		t.Fatal(err)
+	}
+	if nodeGot.Node.ID != agent.TenantRootID() || len(nodeGot.Children) != 1 || nodeGot.Children[0].ID != agent.ScopeID("category", "tools") {
+		t.Fatalf("unexpected lens node response: %+v", nodeGot)
+	}
+	if rec404 := doInProcess(t, h, http.MethodGet, "/admin/distill/lenses/security/node/digest:0:missing:x", nil); rec404.Code != http.StatusNotFound {
+		t.Fatalf("missing lens node status = %d, want 404", rec404.Code)
+	}
+
+	// POST /admin/distill/reground: turn 1 returns changed nodes + nextCursor; turn 2 reports unchanged.
+	recReg1 := doInProcess(t, h, http.MethodPost, "/admin/distill/reground", strings.NewReader(`{}`))
+	if recReg1.Code != http.StatusOK {
+		t.Fatalf("reground turn 1 status = %d, want 200; body=%s", recReg1.Code, recReg1.Body.String())
+	}
+	var d1 agent.RegroundDelta
+	if err := json.Unmarshal(recReg1.Body.Bytes(), &d1); err != nil {
+		t.Fatal(err)
+	}
+	if len(d1.Changed) == 0 || d1.NextCursor == "" {
+		t.Fatalf("expected changed nodes and nextCursor, got %+v", d1)
+	}
+	recReg2 := doInProcess(t, h, http.MethodPost, "/admin/distill/reground", strings.NewReader(`{"cursor":"`+d1.NextCursor+`"}`))
+	if recReg2.Code != http.StatusOK {
+		t.Fatalf("reground turn 2 status = %d, want 200; body=%s", recReg2.Code, recReg2.Body.String())
+	}
+	var d2 agent.RegroundDelta
+	if err := json.Unmarshal(recReg2.Body.Bytes(), &d2); err != nil {
+		t.Fatal(err)
+	}
+	if len(d2.Changed) != 0 || d2.Unchanged == 0 {
+		t.Fatalf("expected unchanged delta on turn 2, got %+v", d2)
+	}
+
+	// Bad cursor -> 400.
+	if recBad := doInProcess(t, h, http.MethodPost, "/admin/distill/reground", strings.NewReader(`{"cursor":"!!!not-base64!!!"}`)); recBad.Code != http.StatusBadRequest {
+		t.Fatalf("bad cursor status = %d, want 400; body=%s", recBad.Code, recBad.Body.String())
 	}
 }

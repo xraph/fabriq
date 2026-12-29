@@ -23,35 +23,77 @@ import (
 const (
 	maxMCPStdioLineBytes = 4 << 20
 	defaultOpenAIDims    = 768
+	defaultOllamaBaseURL = "http://localhost:11434/v1"
 )
 
+type aiEnvSpec struct {
+	provider   string
+	baseURL    string
+	apiKey     string
+	embedModel string
+	chatModel  string
+	dimsVar    string
+	dimsRaw    string
+}
+
+func resolveAIEnv(getenv func(string) string) aiEnvSpec {
+	oEmbed := strings.TrimSpace(getenv("FABRIQ_OPENAI_EMBED_MODEL"))
+	oChat := strings.TrimSpace(getenv("FABRIQ_OPENAI_MODEL"))
+	if oEmbed != "" || oChat != "" {
+		return aiEnvSpec{
+			provider:   "openai",
+			baseURL:    strings.TrimSpace(getenv("FABRIQ_OPENAI_BASE_URL")),
+			apiKey:     strings.TrimSpace(getenv("FABRIQ_OPENAI_API_KEY")),
+			embedModel: oEmbed,
+			chatModel:  oChat,
+			dimsVar:    "FABRIQ_OPENAI_DIMS",
+			dimsRaw:    strings.TrimSpace(getenv("FABRIQ_OPENAI_DIMS")),
+		}
+	}
+	lEmbed := strings.TrimSpace(getenv("FABRIQ_OLLAMA_EMBED_MODEL"))
+	lChat := strings.TrimSpace(getenv("FABRIQ_OLLAMA_MODEL"))
+	if lEmbed != "" || lChat != "" {
+		base := strings.TrimSpace(getenv("FABRIQ_OLLAMA_BASE_URL"))
+		if base == "" {
+			base = defaultOllamaBaseURL
+		}
+		return aiEnvSpec{
+			provider:   "ollama",
+			baseURL:    base,
+			apiKey:     strings.TrimSpace(getenv("FABRIQ_OLLAMA_API_KEY")),
+			embedModel: lEmbed,
+			chatModel:  lChat,
+			dimsVar:    "FABRIQ_OLLAMA_DIMS",
+			dimsRaw:    strings.TrimSpace(getenv("FABRIQ_OLLAMA_DIMS")),
+		}
+	}
+	return aiEnvSpec{provider: "unset"}
+}
+
 // aiModelsFromEnv builds optional OpenAI-compatible Embedder and Summarizer
-// clients from FABRIQ_OPENAI_* environment variables. Returns (nil, nil, nil)
-// when neither model variable is set.
+// clients from FABRIQ_OPENAI_* (preferred) or FABRIQ_OLLAMA_* environment
+// variables. Returns (nil, nil, nil) when neither provider is configured.
 func aiModelsFromEnv(getenv func(string) string) (*openai.Embedder, *openai.Summarizer, error) {
-	embedModel := strings.TrimSpace(getenv("FABRIQ_OPENAI_EMBED_MODEL"))
-	chatModel := strings.TrimSpace(getenv("FABRIQ_OPENAI_MODEL"))
-	if embedModel == "" && chatModel == "" {
+	spec := resolveAIEnv(getenv)
+	if spec.provider == "unset" {
 		return nil, nil, nil
 	}
-	baseURL := strings.TrimSpace(getenv("FABRIQ_OPENAI_BASE_URL"))
-	apiKey := strings.TrimSpace(getenv("FABRIQ_OPENAI_API_KEY"))
 
 	var emb *openai.Embedder
-	if embedModel != "" {
+	if spec.embedModel != "" {
 		dims := defaultOpenAIDims
-		if raw := strings.TrimSpace(getenv("FABRIQ_OPENAI_DIMS")); raw != "" {
-			parsed, err := strconv.Atoi(raw)
+		if spec.dimsRaw != "" {
+			parsed, err := strconv.Atoi(spec.dimsRaw)
 			if err != nil || parsed <= 0 {
-				return nil, nil, fmt.Errorf("FABRIQ_OPENAI_DIMS must be a positive integer, got %q", raw)
+				return nil, nil, fmt.Errorf("%s must be a positive integer, got %q", spec.dimsVar, spec.dimsRaw)
 			}
 			dims = parsed
 		}
 		var err error
 		emb, err = openai.NewEmbedder(openai.EmbedConfig{
-			BaseURL:            baseURL,
-			APIKey:             apiKey,
-			Model:              embedModel,
+			BaseURL:            spec.baseURL,
+			APIKey:             spec.apiKey,
+			Model:              spec.embedModel,
 			Dims:               dims,
 			SendDimensions:     true,
 			TruncateMatryoshka: true,
@@ -62,12 +104,12 @@ func aiModelsFromEnv(getenv func(string) string) (*openai.Embedder, *openai.Summ
 	}
 
 	var sum *openai.Summarizer
-	if chatModel != "" {
+	if spec.chatModel != "" {
 		var err error
 		sum, err = openai.NewSummarizer(openai.SummarizeConfig{
-			BaseURL: baseURL,
-			APIKey:  apiKey,
-			Model:   chatModel,
+			BaseURL: spec.baseURL,
+			APIKey:  spec.apiKey,
+			Model:   spec.chatModel,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -208,11 +250,17 @@ func renderAIDoctor(out io.Writer, r *registry.Registry, getenv func(string) str
 	if getenv("FABRIQ_POSTGRES_DSN") != "" {
 		dsnStatus = "configured"
 	}
-	model := getenv("FABRIQ_OPENAI_MODEL")
+	spec := resolveAIEnv(getenv)
+	model := spec.chatModel
 	if model == "" {
 		model = "unset"
 	}
-	_, _ = fmt.Fprintf(out, "\ndigest_node: %v | postgres_dsn: %s | openai_model: %s\n", digestOK, dsnStatus, model)
+	embedModel := spec.embedModel
+	if embedModel == "" {
+		embedModel = "unset"
+	}
+	_, _ = fmt.Fprintf(out, "\ndigest_node: %v | postgres_dsn: %s | ai_provider: %s | chat_model: %s | embed_model: %s\n",
+		digestOK, dsnStatus, spec.provider, model, embedModel)
 }
 
 func renderMerkleTree(out io.Writer, lines []agent.MapLine) {
