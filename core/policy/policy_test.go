@@ -749,13 +749,12 @@ func TestWrap_PreservesAndConstrainsLiveQuery(t *testing.T) {
 		},
 	}
 
-	// Base without LiveQuery returns ErrNotImplemented.
+	// Base without LiveQuery must not expose LiveQuerier on the wrapper.
 	type liveCapable interface {
 		LiveQuery(ctx context.Context, q livequery.LiveQuery) (livequery.Snapshot, <-chan livequery.LiveDelta, *livequery.Handle, error)
 	}
-	noLive := policy.Wrap(fab, reg, pol).(liveCapable)
-	if _, _, _, err := noLive.LiveQuery(ctx, livequery.LiveQuery{Entity: "asset", Limit: 5}); !errors.Is(err, fabriqerr.ErrStoreNotConfigured) {
-		t.Fatalf("base without LiveQuery expected ErrStoreNotConfigured, got %v", err)
+	if _, ok := policy.Wrap(fab, reg, pol).(liveCapable); ok {
+		t.Fatal("base without LiveQuery must not expose LiveQuerier when wrapped")
 	}
 
 	// Base with LiveQuery gets policy filter injected and denied entities blocked.

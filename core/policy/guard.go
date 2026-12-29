@@ -202,24 +202,6 @@ func (f *guardedFabric) WaitForProjection(ctx context.Context, projectionName, a
 	return f.base.WaitForProjection(ctx, projectionName, aggregate, aggID, version)
 }
 
-type liveQuerier interface {
-	LiveQuery(ctx context.Context, q livequery.LiveQuery) (livequery.Snapshot, <-chan livequery.LiveDelta, *livequery.Handle, error)
-}
-
-// LiveQuery delegates to the wrapped fabric's LiveQuery method when present,
-// enforcing pol via ConstrainLiveQuery before execution.
-func (f *guardedFabric) LiveQuery(ctx context.Context, q livequery.LiveQuery) (livequery.Snapshot, <-chan livequery.LiveDelta, *livequery.Handle, error) {
-	lq, ok := f.base.(liveQuerier)
-	if !ok {
-		return livequery.Snapshot{}, nil, nil, fmt.Errorf("fabriq: live queries not configured on wrapped fabric: %w", fabriqerr.ErrStoreNotConfigured)
-	}
-	constrained, err := ConstrainLiveQuery(ctx, f.pol, q)
-	if err != nil {
-		return livequery.Snapshot{}, nil, nil, err
-	}
-	return lq.LiveQuery(ctx, constrained)
-}
-
 func (f *guardedFabric) Subscribe(ctx context.Context, scope query.SubscribeScope) (<-chan query.Delta, error) {
 	dec, err := checkRead(ctx, f.pol, scope.Entity)
 	if err != nil {

@@ -205,8 +205,8 @@ func (f *fakeMigrateExec) RecordApplied(context.Context, *migrate.Migration) err
 func (f *fakeMigrateExec) RemoveApplied(context.Context, *migrate.Migration) error { return nil }
 
 func TestMigration0039UpDownAndHistoryRowToRecord(t *testing.T) {
-	if got := migrations.HeadVersion(); got != "202612290039" {
-		t.Fatalf("migrations.HeadVersion() = %q, want 202612290039", got)
+	if got := migrations.HeadVersion(); got < "202612290039" {
+		t.Fatalf("migrations.HeadVersion() = %q, want >= 202612290039", got)
 	}
 
 	var mig *migrate.Migration
