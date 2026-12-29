@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/xraph/grove/drivers/pgdriver"
+
+	"github.com/xraph/fabriq/core/command"
 )
 
 // Default settings for NotifyCoalescer.
@@ -189,7 +191,6 @@ func (c *NotifyCoalescer) Notify(ctx context.Context, payload string) error {
 		c.window = c.minWindow
 		c.burstCount = 0
 		c.sending = true
-		c.lastSent = now
 		c.mu.Unlock()
 		return c.dispatch(ctx, payload)
 	}
@@ -229,7 +230,6 @@ func (c *NotifyCoalescer) Flush(ctx context.Context) error {
 	c.pendingPayload = ""
 	c.pending = false
 	c.sending = true
-	c.lastSent = c.now()
 	c.mu.Unlock()
 	return c.dispatch(ctx, payload)
 }
@@ -251,12 +251,23 @@ func (c *NotifyCoalescer) Close() error {
 	c.pendingPayload = ""
 	c.pending = false
 	c.sending = true
-	c.lastSent = c.now()
 	c.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(c.baseCtx, c.flushTimeout)
 	defer cancel()
 	return c.dispatch(ctx, payload)
+}
+
+// PostCommitHook adapts NotifyCoalescer to command.PostCommitHook so callers
+// can coalesce outbox wakeups after a command batch commits using the last
+// envelope ID. An empty change slice is a no-op.
+func (c *NotifyCoalescer) PostCommitHook() command.PostCommitHook {
+	return command.PostCommitFunc(func(ctx context.Context, changes []command.Change) {
+		if len(changes) == 0 {
+			return
+		}
+		_ = c.Notify(ctx, changes[len(changes)-1].Envelope.ID)
+	})
 }
 
 // Stats returns a point-in-time snapshot of coalescer counters.
@@ -284,7 +295,6 @@ func (c *NotifyCoalescer) onTimer() {
 	c.pendingPayload = ""
 	c.pending = false
 	c.sending = true
-	c.lastSent = c.now()
 	c.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(c.baseCtx, c.flushTimeout)
@@ -301,6 +311,7 @@ func (c *NotifyCoalescer) dispatch(ctx context.Context, payload string) error {
 		c.errs++
 	} else {
 		c.sent++
+		c.lastSent = c.now()
 	}
 	if !c.closed && c.pending && c.timer == nil {
 		delay := c.window

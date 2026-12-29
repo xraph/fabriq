@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xraph/fabriq/core/command"
 	"github.com/xraph/fabriq/core/event"
 	"github.com/xraph/fabriq/core/registry"
 )
@@ -275,5 +276,189 @@ func TestStoreTx_AppendOutboxUsesCoalescerAndMetadata(t *testing.T) {
 	}
 	if err := c.Notify(context.Background(), "after-close"); !errors.Is(err, ErrCoalescerClosed) {
 		t.Fatalf("expected coalescer closed after Adapter.Close(), got %v", err)
+	}
+}
+
+func TestNotifyCoalescer_TimerFlushCloseAndErrorHandling(t *testing.T) {
+	t.Run("timer flushes coalesced burst automatically", func(t *testing.T) {
+		var mu sync.Mutex
+		var sent []string
+		done := make(chan struct{}, 4)
+
+		c := NewNotifyCoalescer("fabriq_outbox", func(_ context.Context, _, payload string) error {
+			mu.Lock()
+			sent = append(sent, payload)
+			mu.Unlock()
+			done <- struct{}{}
+			return nil
+		},
+			WithCoalescerMinWindow(15*time.Millisecond),
+			WithCoalescerMaxWindow(30*time.Millisecond),
+			WithCoalescerIdleThreshold(200*time.Millisecond),
+		)
+		defer func() { _ = c.Close() }()
+
+		if err := c.Notify(context.Background(), "e1"); err != nil {
+			t.Fatalf("Notify e1: %v", err)
+		}
+		<-done
+		for _, p := range []string{"e2", "e3", "e4"} {
+			if err := c.Notify(context.Background(), p); err != nil {
+				t.Fatalf("Notify %s: %v", p, err)
+			}
+		}
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for automatic coalescer timer flush")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(sent) != 2 || sent[0] != "e1" || sent[1] != "e4" {
+			t.Fatalf("sent = %v, want [e1 e4]", sent)
+		}
+	})
+
+	t.Run("close flushes pending and rejects future notifies", func(t *testing.T) {
+		var mu sync.Mutex
+		var sent []string
+		c := NewNotifyCoalescer("fabriq_outbox", func(_ context.Context, _, payload string) error {
+			mu.Lock()
+			sent = append(sent, payload)
+			mu.Unlock()
+			return nil
+		},
+			WithCoalescerMinWindow(5*time.Second),
+			WithCoalescerIdleThreshold(5*time.Second),
+		)
+		if err := c.Notify(context.Background(), "c1"); err != nil {
+			t.Fatalf("Notify c1: %v", err)
+		}
+		if err := c.Notify(context.Background(), "c2"); err != nil {
+			t.Fatalf("Notify c2: %v", err)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := c.Notify(context.Background(), "c3"); !errors.Is(err, ErrCoalescerClosed) {
+			t.Fatalf("Notify after Close err = %v, want ErrCoalescerClosed", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(sent) != 2 || sent[1] != "c2" {
+			t.Fatalf("sent = %v, want [c1 c2]", sent)
+		}
+	})
+
+	t.Run("immediate error increments errors without advancing lastSent", func(t *testing.T) {
+		var mu sync.Mutex
+		fail := true
+		var sent []string
+		cur := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+		c := NewNotifyCoalescer("fabriq_outbox", func(_ context.Context, _, payload string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if fail {
+				return errors.New("pg_notify failed")
+			}
+			sent = append(sent, payload)
+			return nil
+		},
+			WithCoalescerMinWindow(50*time.Millisecond),
+			WithCoalescerIdleThreshold(100*time.Millisecond),
+			WithCoalescerClock(func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return cur
+			}),
+		)
+		defer func() { _ = c.Close() }()
+
+		if err := c.Notify(context.Background(), "fail-1"); err == nil {
+			t.Fatal("expected immediate notify error")
+		}
+		mu.Lock()
+		fail = false
+		cur = cur.Add(time.Millisecond)
+		mu.Unlock()
+
+		// Must fire immediately instead of being throttled by the failed send.
+		if err := c.Notify(context.Background(), "ok-2"); err != nil {
+			t.Fatalf("Notify ok-2: %v", err)
+		}
+		stats := c.Stats()
+		if stats.Errors != 1 || stats.Sent != 1 || stats.Pending {
+			t.Fatalf("unexpected stats after error+retry: %+v", stats)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(sent) != 1 || sent[0] != "ok-2" {
+			t.Fatalf("sent = %v, want [ok-2]", sent)
+		}
+	})
+
+	t.Run("PostCommitHook coalesces batch with last envelope ID", func(t *testing.T) {
+		var mu sync.Mutex
+		var sent []string
+		c := NewNotifyCoalescer("fabriq_outbox", func(_ context.Context, _, payload string) error {
+			mu.Lock()
+			sent = append(sent, payload)
+			mu.Unlock()
+			return nil
+		})
+		defer func() { _ = c.Close() }()
+
+		a := &Adapter{coalescer: c}
+		hook := a.NotifyPostCommitHook()
+		hook.AfterCommit(context.Background(), nil)
+		hook.AfterCommit(context.Background(), []command.Change{
+			{Envelope: event.Envelope{ID: "01FIRST"}},
+			{Envelope: event.Envelope{ID: "01LAST"}},
+		})
+		mu.Lock()
+		defer mu.Unlock()
+		if len(sent) != 1 || sent[0] != "01LAST" {
+			t.Fatalf("sent = %v, want [01LAST]", sent)
+		}
+	})
+}
+
+func TestRelay_DrainAllPartialFailureAndEmptyPolls(t *testing.T) {
+	reg := registry.New()
+	pub := &fakeRelayPublisher{failOn: "03B"}
+	tx := &fakeRelayTx{
+		rows: []outboxScanRow{
+			{ID: "03A", TenantID: "acme", Aggregate: "site", AggID: "S1", Version: 1, Type: "site.created", At: "2026-12-29T12:00:00Z", PayloadSchemaVersion: 1, Payload: `{}`},
+			{ID: "03B", TenantID: "acme", Aggregate: "site", AggID: "S2", Version: 1, Type: "site.created", At: "2026-12-29T12:00:01Z", PayloadSchemaVersion: 1, Payload: `{}`},
+		},
+	}
+	var onPubTotal int
+	relay := &Relay{
+		reg:          reg,
+		pub:          pub,
+		batch:        128,
+		pollInterval: time.Second,
+		beginTx:      func(context.Context) (relayTx, error) { return tx, nil },
+		onPublish:    func(n int) { onPubTotal += n },
+	}
+
+	total, err := relay.DrainAll(context.Background())
+	if err == nil {
+		t.Fatal("expected partial publish error")
+	}
+	if total != 1 || onPubTotal != 1 {
+		t.Fatalf("total=%d onPubTotal=%d, want 1 and 1", total, onPubTotal)
+	}
+
+	// Empty poll increments EmptyPolls.
+	relay.beginTx = func(context.Context) (relayTx, error) { return &fakeRelayTx{}, nil }
+	n, err := relay.DrainAll(context.Background())
+	if err != nil || n != 0 {
+		t.Fatalf("empty DrainAll = (%d, %v), want (0, nil)", n, err)
+	}
+	if got := relay.Metrics().EmptyPolls; got != 1 {
+		t.Fatalf("EmptyPolls = %d, want 1", got)
 	}
 }

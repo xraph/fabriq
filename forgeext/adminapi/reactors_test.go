@@ -261,3 +261,51 @@ func TestReactors_AuthorizerEnforced(t *testing.T) {
 		t.Fatalf("POST replay authz err status = %d, want 500", rec.Code)
 	}
 }
+
+func TestReactors_CapabilitiesAndValidation(t *testing.T) {
+	receipts := reactor.NewMemoryReceiptStore()
+	dlq := reactor.NewMemoryDLQStore()
+	runner, err := reactor.NewRunner(reactor.Spec{
+		Name:   "order-email",
+		Handle: func(context.Context, event.Envelope) error { return nil },
+	}, noopReactorSource{}, receipts, dlq)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	mgr := reactor.NewManager()
+	if err := mgr.Register(runner); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	world := buildTestWorld(t)
+
+	// Deny reactors.read -> 403 on GET /admin/reactors and GET /admin/reactors/:name/dlq.
+	denyRead := fakeBackedAdminExt(t, world, WithReactors(mgr), WithAuthorizer(AuthorizerFunc(func(_ context.Context, capName string) (bool, error) {
+		return capName != "reactors.read", nil
+	})))
+	hRead := buildHandler(t, denyRead)
+	if rec := serveJSON(t, hRead, http.MethodGet, "/admin/reactors", nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /admin/reactors status = %d, want 403", rec.Code)
+	}
+	if rec := serveJSON(t, hRead, http.MethodGet, "/admin/reactors/order-email/dlq", nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /admin/reactors/order-email/dlq status = %d, want 403", rec.Code)
+	}
+
+	// Deny reactors.admin -> 403 on POST /admin/reactors/:name/dlq/:id/replay.
+	denyAdmin := fakeBackedAdminExt(t, world, WithReactors(mgr), WithAuthorizer(AuthorizerFunc(func(_ context.Context, capName string) (bool, error) {
+		return capName != "reactors.admin", nil
+	})))
+	hAdmin := buildHandler(t, denyAdmin)
+	if rec := serveJSON(t, hAdmin, http.MethodPost, "/admin/reactors/order-email/dlq/id-1/replay", map[string]any{}); rec.Code != http.StatusForbidden {
+		t.Fatalf("POST replay status = %d, want 403", rec.Code)
+	}
+
+	// Validation: invalid status and limit return 400.
+	hOK := buildHandler(t, fakeBackedAdminExt(t, world, WithReactors(mgr)))
+	if rec := serveJSON(t, hOK, http.MethodGet, "/admin/reactors/order-email/dlq?status=bogus", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid status code = %d, want 400", rec.Code)
+	}
+	if rec := serveJSON(t, hOK, http.MethodGet, "/admin/reactors/order-email/dlq?limit=0", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid limit code = %d, want 400", rec.Code)
+	}
+}
