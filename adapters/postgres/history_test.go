@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xraph/grove/driver"
+	"github.com/xraph/grove/migrate"
+
 	"github.com/xraph/fabriq/core/command"
 	"github.com/xraph/fabriq/core/event"
 	"github.com/xraph/fabriq/core/fabriqerr"
@@ -170,5 +173,93 @@ func TestPostgresHistoryStoreOperations(t *testing.T) {
 	listBr, err := store.ListBranches(ctx, "acme")
 	if err != nil || len(listBr) != 1 {
 		t.Fatalf("ListBranches = (%+v, %v), want 1", listBr, err)
+	}
+
+	// RecordTx rejects nil tx.
+	if err := store.RecordTx(ctx, nil, history.VersionRecord{Entity: "asset", AggID: "a1", Version: 3}); err == nil {
+		t.Fatal("expected error for nil command.Tx")
+	}
+}
+
+type fakeMigrateExec struct {
+	stmts []string
+}
+
+func (f *fakeMigrateExec) Exec(_ context.Context, query string, _ ...any) (driver.Result, error) {
+	f.stmts = append(f.stmts, query)
+	return nil, nil
+}
+
+func (f *fakeMigrateExec) Query(context.Context, string, ...any) (driver.Rows, error) {
+	return nil, nil
+}
+
+func (f *fakeMigrateExec) EnsureMigrationTable(context.Context) error { return nil }
+func (f *fakeMigrateExec) EnsureLockTable(context.Context) error      { return nil }
+func (f *fakeMigrateExec) AcquireLock(context.Context, string) error  { return nil }
+func (f *fakeMigrateExec) ReleaseLock(context.Context) error          { return nil }
+func (f *fakeMigrateExec) ListApplied(context.Context) ([]*migrate.AppliedMigration, error) {
+	return nil, nil
+}
+func (f *fakeMigrateExec) RecordApplied(context.Context, *migrate.Migration) error { return nil }
+func (f *fakeMigrateExec) RemoveApplied(context.Context, *migrate.Migration) error { return nil }
+
+func TestMigration0039UpDownAndHistoryRowToRecord(t *testing.T) {
+	if got := migrations.HeadVersion(); got != "202612290039" {
+		t.Fatalf("migrations.HeadVersion() = %q, want 202612290039", got)
+	}
+
+	var mig *migrate.Migration
+	for _, m := range migrations.Group().Migrations() {
+		if m.Version == "202612290039" {
+			mig = m
+			break
+		}
+	}
+	if mig == nil {
+		t.Fatal("migration 202612290039 not found")
+	}
+
+	if err := mig.Down(context.Background(), nil); err == nil {
+		t.Fatal("migration 0039 Down must fail with nil executor")
+	}
+
+	upExec := &fakeMigrateExec{}
+	if err := mig.Up(context.Background(), upExec); err != nil {
+		t.Fatalf("migration 0039 Up: %v", err)
+	}
+	joinedUp := strings.Join(upExec.stmts, "\n")
+	for _, want := range []string{
+		"fabriq_aggregate_history",
+		"fabriq_tenant_branches",
+		"FORCE ROW LEVEL SECURITY",
+		"tenant_isolation",
+		"tenant_branch_isolation",
+	} {
+		if !strings.Contains(joinedUp, want) {
+			t.Fatalf("migration 0039 Up missing %q:\n%s", want, joinedUp)
+		}
+	}
+
+	downExec := &fakeMigrateExec{}
+	if err := mig.Down(context.Background(), downExec); err != nil {
+		t.Fatalf("migration 0039 Down: %v", err)
+	}
+	joinedDown := strings.Join(downExec.stmts, "\n")
+	if !strings.Contains(joinedDown, "DROP TABLE IF EXISTS fabriq_tenant_branches") ||
+		!strings.Contains(joinedDown, "DROP TABLE IF EXISTS fabriq_aggregate_history") {
+		t.Fatalf("migration 0039 Down missing drop statements:\n%s", joinedDown)
+	}
+
+	// historyRow.toRecord handles empty and populated payloads.
+	empty := (historyRow{TenantID: "acme", Entity: "asset", AggID: "a1", Version: 1}).toRecord()
+	if string(empty.Payload) != "{}" {
+		t.Fatalf("empty toRecord payload = %q, want {}", empty.Payload)
+	}
+	raw := []byte(`{"name":"pump"}`)
+	pop := (historyRow{TenantID: "acme", Entity: "asset", AggID: "a1", Version: 2, Payload: raw}).toRecord()
+	raw[2] = 'X' // mutate caller slice; toRecord must have copied it.
+	if string(pop.Payload) != `{"name":"pump"}` {
+		t.Fatalf("populated toRecord payload aliased input: %q", pop.Payload)
 	}
 }

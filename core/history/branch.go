@@ -471,7 +471,7 @@ func decodeRecordInto(ent *registry.Entity, payload json.RawMessage, into any) e
 			return fmt.Errorf("fabriq: dynamic branch Get target must be *map[string]any, got %T", into)
 		}
 	}
-	return json.Unmarshal(payload, into)
+	return decodeStaticRecord(ent, payload, into)
 }
 
 func decodeRecordElem(ent *registry.Entity, payload json.RawMessage) (any, error) {
@@ -483,10 +483,31 @@ func decodeRecordElem(ent *registry.Entity, payload json.RawMessage) (any, error
 		return m, nil
 	}
 	elem := ent.Binding.NewModel()
-	if err := json.Unmarshal(payload, elem); err != nil {
+	if err := decodeStaticRecord(ent, payload, elem); err != nil {
 		return nil, err
 	}
 	return elem, nil
+}
+
+// decodeStaticRecord decodes a column-keyed JSON snapshot into a bound struct
+// pointer. It runs json.Unmarshal first (for json tags, time.Time, pointers,
+// and nested values), then populates any remaining grove-only columns without
+// clobbering fields already decoded by JSON.
+func decodeStaticRecord(ent *registry.Entity, payload json.RawMessage, into any) error {
+	if err := json.Unmarshal(payload, into); err != nil {
+		return err
+	}
+	var vals map[string]any
+	if err := json.Unmarshal(payload, &vals); err != nil {
+		return err
+	}
+	for col, v := range vals {
+		if v == nil {
+			continue
+		}
+		_ = ent.Binding.Populate(into, map[string]any{col: v})
+	}
+	return nil
 }
 
 func indexLoadedSlice(ent *registry.Entity, into any) (map[string]any, error) {

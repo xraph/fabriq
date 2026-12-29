@@ -2,7 +2,9 @@ package livequery_test
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -226,4 +228,97 @@ func TestLiveAggregateEngineValidationAndFeed(t *testing.T) {
 	// Double unsubscribe must be safe.
 	unsub()
 	unsub()
+}
+
+func TestLiveAggregateEngineNumericToNilTransitions(t *testing.T) {
+	ctx := tenant.MustWithTenant(context.Background(), "acme")
+	eng := livequery.NewLiveAggregateEngine()
+
+	q := livequery.AggregateQuery{
+		Entity: "metric",
+		Measures: []livequery.AggregateMeasure{
+			{Op: livequery.AggCount, As: "rows"},
+			{Op: livequery.AggCount, Field: "val", As: "num_rows"},
+			{Op: livequery.AggSum, Field: "val", As: "sum_val"},
+			{Op: livequery.AggMin, Field: "val", As: "min_val"},
+			{Op: livequery.AggMax, Field: "val", As: "max_val"},
+			{Op: livequery.AggAvg, Field: "val", As: "avg_val"},
+		},
+	}
+
+	_, _, unsub, err := eng.Subscribe(ctx, q)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer unsub()
+
+	// Insert numeric value.
+	emitted, err := eng.Apply(ctx, "metric", aggChange("m1", 1, false, map[string]any{"val": 42.0}, "1-0"))
+	if err != nil || len(emitted) != 1 {
+		t.Fatalf("insert numeric = (%+v, %v)", emitted, err)
+	}
+	assertApprox(t, "min_val", emitted[0].Bucket.Values["min_val"], 42)
+	assertApprox(t, "max_val", emitted[0].Bucket.Values["max_val"], 42)
+	assertApprox(t, "avg_val", emitted[0].Bucket.Values["avg_val"], 42)
+
+	// Transition m1.val from 42 -> nil: bucket remains (Count==1), MIN/MAX absent, AVG/SUM/num_rows == 0.
+	emitted, err = eng.Apply(ctx, "metric", aggChange("m1", 2, false, map[string]any{"val": nil}, "2-0"))
+	if err != nil || len(emitted) != 1 {
+		t.Fatalf("transition to nil = (%+v, %v)", emitted, err)
+	}
+	b := emitted[0].Bucket
+	if b.Count != 1 {
+		t.Fatalf("bucket count = %d, want 1", b.Count)
+	}
+	assertApprox(t, "rows", b.Values["rows"], 1)
+	assertApprox(t, "num_rows", b.Values["num_rows"], 0)
+	assertApprox(t, "sum_val", b.Values["sum_val"], 0)
+	assertApprox(t, "avg_val", b.Values["avg_val"], 0)
+	if _, hasMin := b.Values["min_val"]; hasMin {
+		t.Fatalf("min_val should be absent when no numeric values remain, got %v", b.Values)
+	}
+	if _, hasMax := b.Values["max_val"]; hasMax {
+		t.Fatalf("max_val should be absent when no numeric values remain, got %v", b.Values)
+	}
+
+	// Transition m1.val back from nil -> 10.
+	emitted, err = eng.Apply(ctx, "metric", aggChange("m1", 3, false, map[string]any{"val": 10.0}, "3-0"))
+	if err != nil || len(emitted) != 1 {
+		t.Fatalf("transition back to numeric = (%+v, %v)", emitted, err)
+	}
+	assertApprox(t, "min_val", emitted[0].Bucket.Values["min_val"], 10)
+	assertApprox(t, "max_val", emitted[0].Bucket.Values["max_val"], 10)
+	assertApprox(t, "avg_val", emitted[0].Bucket.Values["avg_val"], 10)
+	assertApprox(t, "num_rows", emitted[0].Bucket.Values["num_rows"], 1)
+}
+
+func TestLiveAggregateEngineConcurrentAccess(t *testing.T) {
+	ctx := tenant.MustWithTenant(context.Background(), "acme")
+	eng := livequery.NewLiveAggregateEngine(livequery.WithAggregateBuffer(16))
+
+	q := livequery.AggregateQuery{
+		Entity:   "event",
+		GroupBy:  []string{"grp"},
+		Measures: []livequery.AggregateMeasure{{Op: livequery.AggCount, As: "c"}, {Op: livequery.AggSum, Field: "v", As: "s"}},
+	}
+
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			_, _, unsub, err := eng.Subscribe(ctx, q)
+			if err != nil {
+				t.Errorf("Subscribe %d: %v", id, err)
+				return
+			}
+			for v := int64(1); v <= 20; v++ {
+				if _, err := eng.Apply(ctx, "event", aggChange(fmt.Sprintf("e-%d", id), v, false, map[string]any{"grp": id % 2, "v": float64(v)}, "")); err != nil {
+					t.Errorf("Apply %d/%d: %v", id, v, err)
+				}
+			}
+			unsub()
+		}(i)
+	}
+	wg.Wait()
 }
