@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	"github.com/xraph/fabriq/core/agent"
+	"github.com/xraph/fabriq/core/command"
 )
 
 // JSON-RPC 2.0 + MCP wire types (minimal, single-request).
@@ -59,13 +60,20 @@ const (
 // version field are not specially validated — this is the documented minimal
 // single-request scope.
 func Dispatch(ctx context.Context, tk *agent.Toolkit, body []byte) []byte {
+	return DispatchWithActions(ctx, tk, nil, nil, body)
+}
+
+// DispatchWithActions handles one MCP JSON-RPC request against tk plus any
+// registered command.ActionSpecs (exposing each action and its .simulate dry-run
+// variant as MCP tools).
+func DispatchWithActions(ctx context.Context, tk *agent.Toolkit, actions *command.ActionRegistry, exec ActionExecutor, body []byte) []byte {
 	var req rpcRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		return marshal(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: codeParseError, Message: "parse error"}})
 	}
+	tools := append(tk.Tools(), actionTools(actions, exec)...)
 	switch req.Method {
 	case "tools/list":
-		tools := tk.Tools()
 		mcpTools := make([]mcpTool, 0, len(tools))
 		for _, t := range tools {
 			mcpTools = append(mcpTools, mcpTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
@@ -80,7 +88,6 @@ func Dispatch(ctx context.Context, tk *agent.Toolkit, body []byte) []byte {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return marshal(rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: codeInvalidParams, Message: "invalid params"}})
 		}
-		tools := tk.Tools()
 		var found *agent.Tool
 		for i := range tools {
 			if tools[i].Name == p.Name {

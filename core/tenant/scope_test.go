@@ -37,3 +37,22 @@ func TestScope_Validation(t *testing.T) {
 		t.Fatalf("tenant clobbered: %q", tid)
 	}
 }
+
+func TestWithoutScope(t *testing.T) {
+	base := tenant.MustWithTenant(context.Background(), "acme")
+	if got := tenant.WithoutScope(base); got != base {
+		t.Fatal("WithoutScope on unscoped ctx should be a no-op")
+	}
+
+	scoped := tenant.MustWithScope(base, "proj_A")
+	cleared := tenant.WithoutScope(scoped)
+	if s, ok := tenant.ScopeFromContext(cleared); ok || s != "" {
+		t.Fatalf("WithoutScope: want ('', false), got (%q, %v)", s, ok)
+	}
+	if got := tenant.ScopeOrEmpty(cleared); got != "" {
+		t.Fatalf("ScopeOrEmpty after WithoutScope: want '', got %q", got)
+	}
+	if tid, err := tenant.FromContext(cleared); err != nil || tid != "acme" {
+		t.Fatalf("tenant not preserved after WithoutScope: (%q, %v)", tid, err)
+	}
+}

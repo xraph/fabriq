@@ -48,11 +48,13 @@ import (
 // Adapter implements command.Store, query.RelationalQuerier,
 // query.TSQuerier and query.VectorQuerier on grove/pgdriver.
 type Adapter struct {
-	gdb      *grove.DB
-	pg       *pgdriver.PgDB
-	reg      *registry.Registry
-	backstop *tenantBackstop
-	state    *StateRepo
+	gdb       *grove.DB
+	pg        *pgdriver.PgDB
+	reg       *registry.Registry
+	backstop  *tenantBackstop
+	state     *StateRepo
+	reactors  *ReactorStore
+	coalescer *NotifyCoalescer
 	// owned reports whether this adapter dialed the grove handle itself. When
 	// false the handle was borrowed (e.g. resolved from a host DI container),
 	// so Close MUST NOT tear it down — the host owns its lifecycle.
@@ -170,6 +172,8 @@ func newAdapter(gdb *grove.DB, pg *pgdriver.PgDB, reg *registry.Registry, cfg op
 
 	a := &Adapter{gdb: gdb, pg: pg, reg: reg, backstop: backstop, owned: owned, sharedSchema: cfg.sharedSchema}
 	a.state = &StateRepo{pg: pg}
+	a.reactors = newReactorStoreWithDB(pg)
+	a.coalescer = NewPGNotifyCoalescer(pg, "fabriq_outbox")
 	return a, nil
 }
 
@@ -196,8 +200,11 @@ func (a *Adapter) stampSearchPath(ctx context.Context, tx *pgdriver.PgTx) error 
 }
 
 // Close releases the connection pool. For a borrowed grove (OpenWithGrove) it
-// is a no-op: the host owns the handle's lifecycle.
+// leaves the pool to the host, while still closing the adapter's notify coalescer.
 func (a *Adapter) Close() error {
+	if a.coalescer != nil {
+		_ = a.coalescer.Close()
+	}
 	if !a.owned {
 		return nil
 	}
@@ -229,6 +236,12 @@ func (a *Adapter) BackstopTrips() int64 { return a.backstop.trips.Load() }
 
 // ProjectionState returns the projection bookkeeping repo.
 func (a *Adapter) ProjectionState() *StateRepo { return a.state }
+
+// ReactorStore returns the Postgres-backed reactor receipt and DLQ store.
+func (a *Adapter) ReactorStore() *ReactorStore { return a.reactors }
+
+// Coalescer returns the adapter's adaptive pg_notify coalescer for outbox wakeups.
+func (a *Adapter) Coalescer() *NotifyCoalescer { return a.coalescer }
 
 // TenantTxRaw opens a tenant-stamped transaction for NON-command components
 // (e.g. the CAS index) that need raw SQL under app.tenant_id + app.scope_id.

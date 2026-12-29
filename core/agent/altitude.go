@@ -231,19 +231,32 @@ func rowHasValue(row json.RawMessage, target string) bool {
 //
 // The function is total: it never panics on nil/empty input or rows.
 func dedupeByAltitude(items []ContextItem, alt Altitude) []ContextItem {
+	kept, _ := dedupeByAltitudeWithPruning(items, alt, false)
+	return kept
+}
+
+func dedupeByAltitudeWithPruning(items []ContextItem, alt Altitude, explain bool) ([]ContextItem, []PrunedItem) {
 	if len(items) == 0 {
-		return items
+		return items, nil
 	}
 
 	switch alt {
 	case AltEntity:
 		out := items[:0:0] // shared-backing-array-safe empty slice
+		var pruned []PrunedItem
 		for _, it := range items {
 			if !isDigest(it.Entity) {
 				out = append(out, it)
+			} else if explain {
+				pruned = append(pruned, PrunedItem{
+					Entity: it.Entity,
+					ID:     it.ID,
+					Reason: "altitude_entity",
+					Tokens: it.Tokens,
+				})
 			}
 		}
-		return out
+		return out, pruned
 
 	case AltScope, AltTenant:
 		// Collect the present digest items.
@@ -256,32 +269,45 @@ func dedupeByAltitude(items []ContextItem, alt Altitude) []ContextItem {
 		if len(digests) == 0 {
 			// No digest available — leave items as-is so the caller still gets
 			// something useful.
-			return items
+			return items, nil
 		}
 		// Keep all digests; drop an entity only if a present digest covers it.
 		out := items[:0:0]
+		var pruned []PrunedItem
 		for _, it := range items {
 			if isDigest(it.Entity) {
 				out = append(out, it)
 				continue
 			}
-			if !coveredByAny(digests, it) {
-				out = append(out, it)
+			if cov, ok := coveringDigest(digests, it); ok {
+				if explain {
+					pruned = append(pruned, PrunedItem{
+						Entity:     it.Entity,
+						ID:         it.ID,
+						Reason:     "digest_cover",
+						CoveredBy:  cov.ID,
+						CoverLevel: digestLevel(cov.Row),
+						CoverKind:  digestKind(cov.Row),
+						Tokens:     it.Tokens,
+					})
+				}
+				continue
 			}
+			out = append(out, it)
 		}
-		return out
+		return out, pruned
 
 	default: // AltAuto or unknown — no-op pass-through
-		return items
+		return items, nil
 	}
 }
 
-// coveredByAny reports whether any of the digest items covers ent.
-func coveredByAny(digests []ContextItem, ent ContextItem) bool {
+// coveringDigest returns the first digest item that covers ent.
+func coveringDigest(digests []ContextItem, ent ContextItem) (ContextItem, bool) {
 	for _, d := range digests {
 		if digestCovers(d.Row, ent) {
-			return true
+			return d, true
 		}
 	}
-	return false
+	return ContextItem{}, false
 }

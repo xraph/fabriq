@@ -122,6 +122,9 @@ type config struct {
 	// NewAdminAPI installs a flagAuthorizer that reproduces the global-flag gates.
 	// Set a host authorizer (e.g. a warden adapter) via WithAuthorizer for per-user RBAC.
 	Authorizer Authorizer
+	// Reactors backs the /admin/reactors list, DLQ, and replay routes. When nil,
+	// those routes respond 501 Not Implemented.
+	Reactors ReactorService
 }
 
 // Option configures the adminapi extension.
@@ -197,6 +200,10 @@ func WithConnectionsRead() Option { return func(c *config) { c.ConnectionsRead =
 // host-supplied Authorizer — the seam for per-user RBAC (e.g. bridging warden).
 // fabriq itself imports no authz system; the host wires the adapter.
 func WithAuthorizer(a Authorizer) Option { return func(c *config) { c.Authorizer = a } }
+
+// WithReactors wires a durable reactor service (typically *reactor.Manager)
+// backing GET /reactors, GET /reactors/:name/dlq, and POST /reactors/:name/dlq/:id/replay.
+func WithReactors(svc ReactorService) Option { return func(c *config) { c.Reactors = svc } }
 
 // WithAuth sets the instance-global API key store. With a store configured,
 // the controller installs API key authentication and registers the /admin/keys
@@ -631,6 +638,13 @@ func (e *Extension) resolveStores() *fabriq.Stores {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.stores
+}
+
+// resolveReactors returns the configured ReactorService, or nil when unset.
+func (e *Extension) resolveReactors() ReactorService {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cfg.Reactors
 }
 
 var _ forge.Extension = (*Extension)(nil)

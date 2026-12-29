@@ -70,6 +70,10 @@ func Group() *migrate.Group {
 			migration0034Tenant,
 			migration0035APIKeyLastUsed,
 			migration0036AggregateRetention,
+			migration0037PgNativePlanes,
+			migration0038CommandIdempotency,
+			migration0039HistoryAndBranches,
+			migration0040ReactorsDLQ,
 		)
 	})
 	return group

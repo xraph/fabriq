@@ -20,7 +20,7 @@ const defaultLimit = 50
 const maxLimit = 200
 
 // capabilities lists the static feature set this admin API supports.
-var capabilities = []string{"entities.read", "entities.write", "schema.read", "schema.write", "plugins.crud", "capabilities.read", "search.read", "vector.read", "spatial.read", "graph.read", "files.read", "files.write", "crdt.read", "live.read", "distill.read", "recall.read", "timeseries.read", "events.read", "vector.write", "command.exec", "agent.remember", "projections.read", "projections.admin", "cache.read", "cache.write", "query.raw"}
+var capabilities = []string{"entities.read", "entities.write", "schema.read", "schema.write", "plugins.crud", "capabilities.read", "search.read", "vector.read", "spatial.read", "graph.read", "files.read", "files.write", "crdt.read", "live.read", "distill.read", "recall.read", "lineage.read", "timeseries.read", "events.read", "vector.write", "command.exec", "agent.remember", "projections.read", "projections.admin", "reactors.read", "reactors.admin", "cache.read", "cache.write", "query.raw"}
 
 // gatedCaps are the capabilities advertised only when the Authorizer permits
 // them for the caller (the historical flag-gated admin caps).
@@ -161,6 +161,10 @@ func (c *adminController) Routes(r forge.Router) error {
 		return err
 	}
 
+	if err := c.registerLineageRoutes(r); err != nil {
+		return err
+	}
+
 	if err := c.registerTimeseriesRoutes(r); err != nil {
 		return err
 	}
@@ -182,6 +186,10 @@ func (c *adminController) Routes(r forge.Router) error {
 	}
 
 	if err := c.registerProjectionRoutes(r); err != nil {
+		return err
+	}
+
+	if err := c.registerReactorRoutes(r); err != nil {
 		return err
 	}
 

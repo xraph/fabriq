@@ -51,7 +51,7 @@ func (r *Fabric) Exec(ctx context.Context, cmd command.Command) (command.Result,
 	if reply.Error != nil {
 		return command.Result{}, errorFromProto(reply.Error)
 	}
-	return resultFromProto(reply.Result), nil
+	return resultFromProtoWithTenant(ctx, reply.Result), nil
 }
 
 // ExecBatch sends N commands to run in one server-side transaction.
@@ -81,7 +81,7 @@ func (r *Fabric) ExecBatch(ctx context.Context, cmds []command.Command) ([]comma
 	}
 	results := make([]command.Result, len(reply.Results))
 	for i, w := range reply.Results {
-		results[i] = resultFromProto(w)
+		results[i] = resultFromProtoWithTenant(ctx, w)
 	}
 	return results, nil
 }

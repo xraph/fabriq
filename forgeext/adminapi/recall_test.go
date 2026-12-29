@@ -185,6 +185,68 @@ func TestMeta_RecallCapability(t *testing.T) {
 	}
 }
 
+// TestRecall_ExplainPassthrough verifies that setting explain=true forwards the
+// flag into agent.Recall and returns explanation and per-item explain payloads,
+// while omitting explain leaves both absent from JSON.
+func TestRecall_ExplainPassthrough(t *testing.T) {
+	world, _ := buildSearchWorld(t)
+	e := fakeBackedAdminExt(t, world, WithEmbedder(stubEmbedder{dims: 3}))
+	h := buildHandler(t, e)
+
+	// Without explain: keys omitted.
+	plainBuf, err := json.Marshal(map[string]any{
+		"query":    "sprocket",
+		"entities": []string{"widget"},
+		"k":        5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainRec := doInProcess(t, h, http.MethodPost, "/admin/recall", bytes.NewReader(plainBuf))
+	plainBytes := plainRec.Body.Bytes()
+	if plainRec.Code != http.StatusOK {
+		t.Fatalf("plain status = %d, body = %s", plainRec.Code, plainBytes)
+	}
+	var plainRaw map[string]any
+	if err = json.Unmarshal(plainBytes, &plainRaw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := plainRaw["explanation"]; ok {
+		t.Fatalf("expected explanation omitted when explain=false: %s", plainBytes)
+	}
+
+	// With explain: explanation + per-item RRF breakdown returned.
+	expBuf, err := json.Marshal(map[string]any{
+		"query":    "sprocket",
+		"entities": []string{"widget"},
+		"k":        5,
+		"explain":  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expRec := doInProcess(t, h, http.MethodPost, "/admin/recall", bytes.NewReader(expBuf))
+	if expRec.Code != http.StatusOK {
+		t.Fatalf("explain status = %d, want 200, body = %s", expRec.Code, expRec.Body.String())
+	}
+	var got recallResponse
+	if err = json.Unmarshal(expRec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.Explanation == nil {
+		t.Fatal("expected non-nil explanation when explain=true")
+	}
+	if len(got.Explanation.Channels) == 0 {
+		t.Fatalf("expected channel latency entries, got %+v", got.Explanation)
+	}
+	if len(got.Items) == 0 || got.Items[0].Explain == nil {
+		t.Fatalf("expected per-item explain breakdown, got %+v", got.Items)
+	}
+	if len(got.Items[0].Explain.Channels) == 0 {
+		t.Fatalf("expected per-item RRF channels, got %+v", got.Items[0].Explain)
+	}
+}
+
 // contains reports whether s contains v.
 func contains(s []string, v string) bool {
 	for _, x := range s {

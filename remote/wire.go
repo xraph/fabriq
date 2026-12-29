@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,12 +24,15 @@ import (
 
 // Stable error codes carried in fabriqpb.Error.code.
 const (
-	codeNotFound        = "not_found"
-	codeVersionConflict = "version_conflict"
-	codeNoTenant        = "no_tenant"
-	codeNotConfigured   = "not_configured"
-	codeNotImplemented  = "not_implemented"
-	codeInternal        = "internal"
+	codeNotFound         = "not_found"
+	codeVersionConflict  = "version_conflict"
+	codeConflict         = "conflict"
+	codePermissionDenied = "permission_denied"
+	codeInvalidInput     = "invalid_input"
+	codeNoTenant         = "no_tenant"
+	codeNotConfigured    = "not_configured"
+	codeNotImplemented   = "not_implemented"
+	codeInternal         = "internal"
 )
 
 func opToWire(o command.Op) (string, error) {
@@ -37,6 +41,8 @@ func opToWire(o command.Op) (string, error) {
 		return "create", nil
 	case command.OpUpdate:
 		return "update", nil
+	case command.OpPatch:
+		return "patch", nil
 	case command.OpDelete:
 		return "delete", nil
 	case command.OpUpsert:
@@ -52,6 +58,8 @@ func opFromWire(s string) (command.Op, error) {
 		return command.OpCreate, nil
 	case "update":
 		return command.OpUpdate, nil
+	case "patch":
+		return command.OpPatch, nil
 	case "delete":
 		return command.OpDelete, nil
 	case "upsert":
@@ -62,7 +70,7 @@ func opFromWire(s string) (command.Op, error) {
 }
 
 // commandToProto builds the wire command; the payload (a registry-typed grove
-// model) crosses as opaque JSON bytes.
+// model) or patch map crosses as opaque JSON bytes.
 func commandToProto(cmd command.Command) (*fabriqpb.Command, error) {
 	op, err := opToWire(cmd.Op)
 	if err != nil {
@@ -73,6 +81,16 @@ func commandToProto(cmd command.Command) (*fabriqpb.Command, error) {
 		Op:              op,
 		AggId:           cmd.AggID,
 		ExpectedVersion: cmd.ExpectedVersion,
+	}
+	if cmd.Op == command.OpPatch {
+		if cmd.Patch != nil {
+			b, mErr := json.Marshal(cmd.Patch)
+			if mErr != nil {
+				return nil, fmt.Errorf("remote: marshal patch: %w", mErr)
+			}
+			pc.Payload = b
+		}
+		return pc, nil
 	}
 	if cmd.Payload != nil {
 		b, mErr := json.Marshal(cmd.Payload)
@@ -88,11 +106,20 @@ func resultToProto(r command.Result) *fabriqpb.Result {
 	return &fabriqpb.Result{AggId: r.AggID, Version: r.Version, EventId: r.EventID}
 }
 
-func resultFromProto(r *fabriqpb.Result) command.Result {
+func resultFromProtoWithTenant(ctx context.Context, r *fabriqpb.Result) command.Result {
 	if r == nil {
 		return command.Result{}
 	}
-	return command.Result{AggID: r.AggId, Version: r.Version, EventID: r.EventId}
+	res := command.Result{AggID: r.AggId, Version: r.Version, EventID: r.EventId}
+	if r.EventId != "" && r.Version > 0 {
+		tid, _ := tenant.FromContext(ctx)
+		res.Bookmark = command.EncodeBookmark(command.Bookmark{
+			TenantID: tid,
+			EventID:  r.EventId,
+			Version:  r.Version,
+		})
+	}
+	return res
 }
 
 // errorToProto maps a fabriq error onto the wire taxonomy; nil stays nil.
@@ -104,8 +131,14 @@ func errorToProto(err error) *fabriqpb.Error {
 	switch {
 	case errors.Is(err, fabriqerr.ErrVersionConflict):
 		we.Code = codeVersionConflict
+	case errors.Is(err, fabriqerr.ErrConflict):
+		we.Code = codeConflict
 	case errors.Is(err, fabriqerr.ErrNotFound):
 		we.Code = codeNotFound
+	case fabriqerr.CodeOf(err) == fabriqerr.CodePermissionDenied:
+		we.Code = codePermissionDenied
+	case fabriqerr.CodeOf(err) == fabriqerr.CodeInvalidInput:
+		we.Code = codeInvalidInput
 	case errors.Is(err, tenant.ErrNoTenant):
 		we.Code = codeNoTenant
 	case errors.Is(err, fabriqerr.ErrStoreNotConfigured):
@@ -126,8 +159,14 @@ func errorFromProto(we *fabriqpb.Error) error {
 	switch we.Code {
 	case codeVersionConflict:
 		return fmt.Errorf("%s: %w", we.Message, fabriqerr.ErrVersionConflict)
+	case codeConflict:
+		return fmt.Errorf("%s: %w", we.Message, fabriqerr.ErrConflict)
 	case codeNotFound:
 		return fmt.Errorf("%s: %w", we.Message, fabriqerr.ErrNotFound)
+	case codePermissionDenied:
+		return fabriqerr.New(fabriqerr.CodePermissionDenied, we.Message)
+	case codeInvalidInput:
+		return fabriqerr.New(fabriqerr.CodeInvalidInput, we.Message)
 	case codeNoTenant:
 		return fmt.Errorf("%s: %w", we.Message, tenant.ErrNoTenant)
 	case codeNotConfigured:

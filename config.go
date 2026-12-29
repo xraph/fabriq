@@ -230,8 +230,9 @@ type AdaptivePoolConfig struct {
 // PostgresConfig locates the source of truth. Required unless Shards is set
 // (it is the one-shard shorthand).
 type PostgresConfig struct {
-	DSN      string `yaml:"dsn" json:"dsn"`
-	PoolSize int    `yaml:"pool_size" json:"pool_size"`
+	DSN            string `yaml:"dsn" json:"dsn"`
+	PoolSize       int    `yaml:"pool_size" json:"pool_size"`
+	NativeFallback bool   `yaml:"nativeFallback" json:"nativeFallback"`
 }
 
 // ShardConfig locates one source-of-truth shard. When Config.Shards is
@@ -415,6 +416,9 @@ func (c Config) Validate() error {
 	if c.Dynamic.Persist && c.Catalog.Enabled() {
 		return fmt.Errorf("fabriq: dynamic.persist is static-mode only")
 	}
+	if c.Postgres.NativeFallback && (c.Catalog.Enabled() || len(c.Shards) > 1) {
+		return fmt.Errorf("fabriq: config: postgres.nativeFallback is only supported for single-database deployments (not catalog mode or multi-shard)")
+	}
 	if c.Catalog.Enabled() {
 		if len(c.Shards) > 0 || len(c.ShardPins) > 0 {
 			return fmt.Errorf("fabriq: config: catalog mode is mutually exclusive with shards/shardPins (one routing authority)")
@@ -461,13 +465,13 @@ func (c Config) Validate() error {
 			}
 		}
 	}
-	if c.Projections.Graph && c.FalkorDB.Addr == "" {
+	if c.Projections.Graph && c.FalkorDB.Addr == "" && !c.Postgres.NativeFallback {
 		return fmt.Errorf("fabriq: config: projections.graph enabled but falkordb.addr is empty")
 	}
-	if c.Projections.Search && len(c.Elasticsearch.Addrs) == 0 && len(c.OpenSearch.Addrs) == 0 {
+	if c.Projections.Search && len(c.Elasticsearch.Addrs) == 0 && len(c.OpenSearch.Addrs) == 0 && !c.Postgres.NativeFallback {
 		return fmt.Errorf("fabriq: config: projections.search enabled but elasticsearch.addrs and opensearch.addrs are empty")
 	}
-	if (c.Projections.Graph || c.Projections.Search) && c.Redis.Addr == "" {
+	if (c.Projections.Graph || c.Projections.Search) && c.Redis.Addr == "" && !c.Postgres.NativeFallback {
 		return fmt.Errorf("fabriq: config: projections need redis.addr for the event stream")
 	}
 	if c.Subscriptions.ConflationWindow < 0 {

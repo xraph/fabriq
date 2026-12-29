@@ -66,11 +66,20 @@ func topSeeds(fused []scoredRef, n int) []ref {
 // graphChannel expands the given scored seeds one hop (or Hops hops) along
 // each seed entity's declared edges (forward) and, when cfg.GraphReverse is
 // set, along edges that point at the seed entity (reverse). Neighbours are
-// ranked by hub-penalized specificity score so convergent causal paths beat
-// super-hub fan-out noise.
+// ranked by hub-penalized specificity score.
 func (t *Toolkit) graphChannel(ctx context.Context, seeds []scoredRef, req RecallRequest) ([]ref, []string, error) {
+	refs, _, warnings, err := t.graphChannelDetailed(ctx, seeds, req, false)
+	return refs, warnings, err
+}
+
+// graphChannelDetailed expands the given scored seeds one hop (or Hops hops)
+// along each seed entity's declared edges (forward) and, when cfg.GraphReverse
+// is set, along edges that point at the seed entity (reverse). Neighbours are
+// ranked by hub-penalized specificity score and, when explain is true, graph
+// traversal provenance is returned for every discovered neighbor.
+func (t *Toolkit) graphChannelDetailed(ctx context.Context, seeds []scoredRef, req RecallRequest, explain bool) (refs []ref, prov map[ref][]GraphProvenance, warnings []string, err error) {
 	if len(seeds) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	hops := req.Hops
 	if hops <= 0 {
@@ -82,31 +91,44 @@ func (t *Toolkit) graphChannel(ctx context.Context, seeds []scoredRef, req Recal
 	}
 
 	scores := map[ref]float64{}
-	var warnings []string
+	if explain {
+		prov = map[ref][]GraphProvenance{}
+	}
 
-	add := func(entity string, ids []string, seedScore float64) {
-		weight := hubPenaltyWeight(seedScore, len(ids))
+	add := func(seed scoredRef, rel, direction, entity string, ids []string) {
+		weight := hubPenaltyWeight(seed.score, len(ids))
 		for _, id := range ids {
 			nr := ref{Entity: entity, ID: id}
+			if explain {
+				prov[nr] = append(prov[nr], GraphProvenance{
+					SeedEntity: seed.Entity,
+					SeedID:     seed.ID,
+					Rel:        rel,
+					Direction:  direction,
+					Hops:       hops,
+				})
+			}
 			scores[nr] += weight
 		}
 	}
 
 	expand := func(seed scoredRef, seedLabel, rel, targetLabel, targetEntity string, reverse bool) error {
 		cypher := expansionCypher(seedLabel, rel, targetLabel, hops, reverse)
+		direction := "out"
+		arrow := "->"
+		if reverse {
+			direction = "in"
+			arrow = "<-"
+		}
 		var ids []string
 		if err := t.fab.Graph().Query(ctx, cypher, map[string]any{"id": seed.ID}, &ids); err != nil {
 			if t.cfg.Strict {
-				dir := "->"
-				if reverse {
-					dir = "<-"
-				}
-				return fmt.Errorf("agent: graph expand %s-[:%s]%s%s: %w", seedLabel, rel, dir, targetLabel, err)
+				return fmt.Errorf("agent: graph expand %s-[:%s]%s%s: %w", seedLabel, rel, arrow, targetLabel, err)
 			}
 			warnings = append(warnings, fmt.Sprintf("graph channel failed for %s-[:%s]: %v", seed.Entity, rel, err))
 			return nil
 		}
-		add(targetEntity, ids, seed.score)
+		add(seed, rel, direction, targetEntity, ids)
 		return nil
 	}
 
@@ -122,7 +144,7 @@ func (t *Toolkit) graphChannel(ctx context.Context, seeds []scoredRef, req Recal
 				continue
 			}
 			if err := expand(seed, ent.Spec.GraphNode, edge.Rel, target.Spec.GraphNode, edge.Target, false); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		// reverse: edges pointing at this entity (opt-in)
@@ -132,9 +154,9 @@ func (t *Toolkit) graphChannel(ctx context.Context, seeds []scoredRef, req Recal
 				continue
 			}
 			if err := expand(seed, ent.Spec.GraphNode, re.Rel, src.Spec.GraphNode, re.Source, true); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 	}
-	return rankGraphRefs(scores), warnings, nil
+	return rankGraphRefs(scores), prov, warnings, nil
 }

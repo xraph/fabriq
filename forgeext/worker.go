@@ -89,7 +89,7 @@ func (e *Extension) Run(ctx context.Context) error {
 	shardPGs := stores.ShardPGs()
 	for _, sp := range shardPGs {
 		sp := sp
-		relay := postgres.NewRelay(sp.PG, e.reg, stores.Redis, relayOpts...)
+		relay := postgres.NewRelay(sp.PG, e.reg, stores.EventPublisher(), relayOpts...)
 		elector := postgres.NewElector(sp.PG, lockKeyRelay)
 		label := "relay"
 		if len(shardPGs) > 1 {
@@ -117,7 +117,7 @@ func (e *Extension) Run(ctx context.Context) error {
 
 	// Scheduled reconciler: leader-elected, one scanner across replicas.
 	reconcileInterval := e.cfg.ReconcileInterval
-	if reconcileInterval > 0 && (stores.Falkor != nil || stores.SearchConfigured()) {
+	if reconcileInterval > 0 && (stores.GraphConfigured() || stores.SearchConfigured()) {
 		reconElector := postgres.NewElector(stores.Postgres, lockKeyReconciler)
 		wg.Add(1)
 		go func() {
@@ -191,7 +191,7 @@ func (e *Extension) Run(ctx context.Context) error {
 			})
 		}()
 	}
-	if stores.Falkor != nil {
+	if stores.GraphConfigured() {
 		engine, err := stores.GraphEngine(e.reg, fab.Upcasters())
 		if err != nil {
 			cancel()
@@ -221,7 +221,7 @@ func (e *Extension) Run(ctx context.Context) error {
 			supervise(runCtx, logger, m, "proj:search", func(c context.Context) error { return engine.Run(c, consumer) })
 		}()
 	}
-	if stores.Analytics != nil && stores.Redis != nil {
+	if stores.Analytics != nil && stores.StreamConfigured() {
 		cons, err := stores.AnalyticsConsumer(e.reg, fab.Upcasters())
 		if err != nil {
 			cancel()
@@ -254,7 +254,7 @@ func (e *Extension) Run(ctx context.Context) error {
 			analyticsRetentionLoop(runCtx, m, sink, retention)
 		}()
 	}
-	if e.cfg.Fabriq.Insights.Enabled && stores.Redis != nil && hasInsightsEntity(e.reg) {
+	if e.cfg.Fabriq.Insights.Enabled && stores.StreamConfigured() && hasInsightsEntity(e.reg) {
 		cons, err := stores.InsightsConsumer(e.reg)
 		if err != nil {
 			cancel()
@@ -268,36 +268,37 @@ func (e *Extension) Run(ctx context.Context) error {
 			defer wg.Done()
 			supervise(runCtx, logger, m, "proj:insights", func(c context.Context) error { return cons.Run(c, consumer) })
 		}()
-	} else if e.cfg.Fabriq.Insights.Enabled && stores.Redis != nil {
+	} else if e.cfg.Fabriq.Insights.Enabled && stores.StreamConfigured() {
 		if logger != nil {
 			logger.Warn("fabriq: insights is enabled but no entity is marked for it; nothing will flow to any tenant's insights store")
 		}
 	}
 
 	// Embedding worker: one consumer per replica, no election needed.
-	if e.cfg.Embedder != nil && stores.Redis != nil && hasEmbeddableEntity(e.reg) {
+	if e.cfg.Embedder != nil && stores.StreamConfigured() && hasEmbeddableEntity(e.reg) {
 		ix, ierr := agent.NewIndexer(fab, e.reg, meteredEmbedder(e.cfg.Embedder, m))
 		if ierr != nil {
 			cancel()
 			return ierr
 		}
 		handle := embedHandler(runCtx, ix, m)
+		src := stores.EventSource()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			supervise(runCtx, logger, m, "proj:embed", func(c context.Context) error {
-				if err := stores.Redis.EnsureGroup(c, "proj:embed"); err != nil {
+				if err := src.EnsureGroup(c, "proj:embed"); err != nil {
 					return err
 				}
-				return stores.Redis.Consume(c, "proj:embed", consumer, handle)
+				return src.Consume(c, "proj:embed", consumer, handle)
 			})
 		}()
 	}
 
 	// Distillation worker: debounced, per-tenant single-flight; one per replica.
 	// Requires an Embedder (digests share the entity vector space) + a Summarizer
-	// + CAS + Redis + at least one distillable entity.
-	if e.cfg.Summarizer != nil && e.cfg.Embedder != nil && stores.Redis != nil && stores.CAS != nil && hasDistillableEntity(e.reg) {
+	// + CAS + event stream + at least one distillable entity.
+	if e.cfg.Summarizer != nil && e.cfg.Embedder != nil && stores.StreamConfigured() && stores.CAS != nil && hasDistillableEntity(e.reg) {
 		dcfg := agent.DistillConfig{
 			VectorDims:    e.cfg.Embedder.Dims(), // dims come straight from the embedder
 			RecipeVersion: e.cfg.DistillRecipeVersion,
@@ -311,14 +312,15 @@ func (e *Extension) Run(ctx context.Context) error {
 		}
 		sw := newDistillSweeper(dist, e.cfg.DistillDebounce, e.cfg.DistillMaxWait, m)
 		handle := distillHandler(runCtx, sw)
+		src := stores.EventSource()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			supervise(runCtx, logger, m, "proj:distill", func(c context.Context) error {
-				if err := stores.Redis.EnsureGroup(c, "proj:distill"); err != nil {
+				if err := src.EnsureGroup(c, "proj:distill"); err != nil {
 					return err
 				}
-				return stores.Redis.Consume(c, "proj:distill", consumer, handle)
+				return src.Consume(c, "proj:distill", consumer, handle)
 			})
 		}()
 	}
@@ -621,7 +623,7 @@ func (e *Extension) reconcileAll(ctx context.Context) {
 		return
 	}
 	for _, tenantID := range tenants {
-		if stores.Falkor != nil {
+		if stores.GraphConfigured() {
 			if rec, err := stores.GraphReconciler(e.reg); err == nil {
 				reconcileTraced(ctx, rec, "graph", tenantID)
 			}

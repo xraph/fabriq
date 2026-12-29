@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -15,13 +16,28 @@ import (
 // InTenantTx implements command.Store: one Postgres transaction, tenant
 // stamped via SET LOCAL, row writes and outbox appends inside it.
 func (a *Adapter) InTenantTx(ctx context.Context, fn func(ctx context.Context, tx command.Tx) error) error {
-	return a.inTenantTx(ctx, func(ptx *pgdriver.PgTx) error {
-		return fn(ctx, &storeTx{ptx: ptx})
+	var stx *storeTx
+	err := a.inTenantTx(ctx, func(ptx *pgdriver.PgTx) error {
+		stx = &storeTx{ptx: ptx, coalescer: a.coalescer}
+		return fn(ctx, stx)
 	})
+	if err == nil && stx != nil {
+		stx.flushNotify(ctx)
+	}
+	return err
 }
 
 type storeTx struct {
-	ptx *pgdriver.PgTx
+	ptx          *pgdriver.PgTx
+	coalescer    *NotifyCoalescer
+	lastNotifyID string
+}
+
+func (t *storeTx) flushNotify(ctx context.Context) {
+	if t.coalescer != nil && t.lastNotifyID != "" {
+		_ = t.coalescer.Notify(ctx, t.lastNotifyID)
+		t.lastNotifyID = ""
+	}
 }
 
 type versionRow struct {
@@ -40,6 +56,12 @@ func (t *storeTx) CurrentVersion(ctx context.Context, ent *registry.Entity, aggI
 		return 0, nil
 	}
 	return rows[0].Version, nil
+}
+
+// CurrentRow reads and row-locks the stored aggregate row for OpPatch merges
+// and dry-run simulation snapshots. Returns (nil, nil) when the row is absent.
+func (t *storeTx) CurrentRow(ctx context.Context, ent *registry.Entity, aggID string) (map[string]any, error) {
+	return currentRow(ctx, ptxRunner{ptx: t.ptx}, ent, aggID)
 }
 
 // ApplyChange writes the aggregate row from the stamped column values.
@@ -94,16 +116,33 @@ func (t *storeTx) Exec(ctx context.Context, sql string, args ...any) error {
 }
 
 func (t *storeTx) AppendOutbox(ctx context.Context, env event.Envelope) error {
+	return t.appendOutbox(ctx, ptxRunner{ptx: t.ptx}, env)
+}
+
+func (t *storeTx) appendOutbox(ctx context.Context, runner rawRunner, env event.Envelope) error {
+	changedJSON := []byte("[]")
+	if len(env.ChangedFields) > 0 {
+		b, err := json.Marshal(env.ChangedFields)
+		if err != nil {
+			return fmt.Errorf("fabriq: marshal changed_fields %s: %w", env.ID, err)
+		}
+		changedJSON = b
+	}
 	const insert = `INSERT INTO fabriq_outbox
-		(id, tenant_id, aggregate, agg_id, version, type, at, payload_schema_version, payload, traceparent)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
-	if _, err := t.ptx.NewRaw(insert,
+		(id, tenant_id, aggregate, agg_id, version, type, at, payload_schema_version, payload, traceparent, changed_fields, actor_id, causation_id, correlation_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`
+	if err := runner.exec(ctx, insert, []any{
 		env.ID, env.TenantID, env.Aggregate, env.AggID, env.Version, env.Type,
 		env.At, env.PayloadSchemaVersion, []byte(env.Payload), env.Traceparent,
-	).Exec(ctx); err != nil {
+		changedJSON, env.ActorID, env.CausationID, env.CorrelationID,
+	}); err != nil {
 		return fmt.Errorf("fabriq: append outbox %s: %w", env.ID, err)
 	}
-	if _, err := t.ptx.NewRaw(`SELECT pg_notify('fabriq_outbox', $1)`, env.ID).Exec(ctx); err != nil {
+	if t.coalescer != nil {
+		t.lastNotifyID = env.ID
+		return nil
+	}
+	if err := runner.exec(ctx, `SELECT pg_notify('fabriq_outbox', $1)`, []any{env.ID}); err != nil {
 		return fmt.Errorf("fabriq: notify outbox: %w", err)
 	}
 	return nil

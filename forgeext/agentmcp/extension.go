@@ -11,6 +11,7 @@ import (
 	"github.com/xraph/forge"
 
 	"github.com/xraph/fabriq/core/agent"
+	"github.com/xraph/fabriq/core/command"
 	"github.com/xraph/fabriq/forgeext"
 )
 
@@ -20,6 +21,8 @@ type config struct {
 	WatchPath    string
 	Embedder     agent.Embedder
 	Toolkit      agent.Config
+	Actions      *command.ActionRegistry
+	ActionExec   ActionExecutor
 	RouteOptions []forge.RouteOption
 }
 
@@ -41,6 +44,15 @@ func WithWritePolicy(p agent.WritePolicy) Option {
 // a later WithConfig call replaces c.Toolkit entirely, clobbering any earlier
 // WithWritePolicy; a later WithWritePolicy only sets c.Toolkit.Write.
 func WithConfig(cfg agent.Config) Option { return func(c *config) { c.Toolkit = cfg } }
+
+// WithActions exposes registered command.ActionSpecs and their .simulate
+// dry-run variants as MCP tools dispatched through exec.
+func WithActions(reg *command.ActionRegistry, exec ActionExecutor) Option {
+	return func(c *config) {
+		c.Actions = reg
+		c.ActionExec = exec
+	}
+}
 
 // WithRouteOptions forwards forge route options (auth middleware, OpenAPI) to
 // the MCP route — fabriq stays auth-agnostic.

@@ -202,3 +202,56 @@ func TestEmbedHandler_NilMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEmbedHandler_SkipsWhenChangedFieldsMissEmbedFields(t *testing.T) {
+	reg := embedReg(t)
+	w := fabriqtest.NewWorld(reg)
+	ix, err := agent.NewIndexer(fabriqtest.NewFabric(w), reg, stubEmb{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle := embedHandler(context.Background(), ix, nil)
+
+	env := event.Envelope{
+		TenantID:      "acme",
+		Aggregate:     "ewdoc",
+		AggID:         "d-skip",
+		Type:          "ewdoc.updated",
+		ChangedFields: []string{"unrelated"},
+		Payload:       json.RawMessage(`{"title":"hello"}`),
+	}
+	if err := handle("s-skip", env); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	ctx, _ := tenant.WithTenant(context.Background(), "acme")
+	var matches []query.VectorMatch
+	if err := w.Vector.Similar(ctx, query.VectorQuery{Entity: "ewdoc", Embedding: []float32{1, 0, 0}, K: 10}, &matches); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range matches {
+		if m.ID == "d-skip" {
+			t.Fatalf("event with disjoint ChangedFields should have been skipped, got match %+v", m)
+		}
+	}
+
+	// Patching an embedded field MUST still index.
+	envMatch := env
+	envMatch.AggID = "d-match"
+	envMatch.ChangedFields = []string{"title"}
+	if err := handle("s-match", envMatch); err != nil {
+		t.Fatalf("handle matching patch: %v", err)
+	}
+	matches = nil
+	if err := w.Vector.Similar(ctx, query.VectorQuery{Entity: "ewdoc", Embedding: []float32{1, 0, 0}, K: 10}, &matches); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range matches {
+		if m.ID == "d-match" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("event touching embedded field should have been indexed; matches=%+v", matches)
+	}
+}

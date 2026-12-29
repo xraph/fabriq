@@ -195,7 +195,7 @@ func (e *Extension) Start(ctx context.Context) error {
 			return fmt.Errorf("fabriq: a Postgres source of truth is required to serve (set postgres.dsn / FABRIQ_POSTGRES_DSN, or shards, or register a *grove.DB in the host container)")
 		}
 	}
-	if e.cfg.RunWorker && cfg.Redis.Addr == "" {
+	if e.cfg.RunWorker && cfg.Redis.Addr == "" && !cfg.Postgres.NativeFallback {
 		return fmt.Errorf("fabriq: a Redis address is required to serve (set redis.addr / FABRIQ_REDIS_ADDR)")
 	}
 	fab, stores, err := fabriq.Open(ctx, e.reg, cfg, e.openOptions()...)
@@ -310,17 +310,23 @@ func (e *Extension) Ready(ctx context.Context) error {
 	if err := sourceHealth(ctx, stores); err != nil {
 		return err
 	}
-	if stores.Redis != nil {
-		if err := stores.Redis.Ping(ctx); err != nil {
-			return fmt.Errorf("fabriq: redis is not reachable: %w", err)
+	if stores.StreamConfigured() {
+		if err := stores.PingStream(ctx); err != nil {
+			if stores.Redis != nil {
+				return fmt.Errorf("fabriq: redis is not reachable: %w", err)
+			}
+			return fmt.Errorf("fabriq: event stream is not reachable: %w", err)
 		}
 	}
 	if err := stores.PingAnalytics(ctx); err != nil {
 		return err
 	}
-	if stores.Falkor != nil {
-		if err := stores.Falkor.PingReadiness(ctx); err != nil {
-			return errors.New("fabriq: falkordb is not reachable")
+	if stores.GraphConfigured() {
+		if err := stores.PingGraph(ctx); err != nil {
+			if stores.Falkor != nil {
+				return errors.New("fabriq: falkordb is not reachable")
+			}
+			return errors.New("fabriq: graph store is not reachable")
 		}
 	}
 	if stores.SearchConfigured() {

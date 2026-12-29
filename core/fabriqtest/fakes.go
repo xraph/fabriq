@@ -132,6 +132,7 @@ type FakeStore struct {
 	db           *memdb
 	mu           sync.Mutex
 	outbox       []event.Envelope
+	idempotency  map[string]map[string]command.IdempotencyRecord // tenant -> key -> record
 	failOnOutbox func() error
 }
 
@@ -165,7 +166,8 @@ func (s *FakeStore) InTenantTx(ctx context.Context, fn func(ctx context.Context,
 	stage := s.db.clone()
 	s.db.mu.RUnlock()
 
-	tx := &fakeTx{store: s, tenantID: tid, stage: stage}
+	idemStage := cloneIdempotencyMap(s.idempotency, tid)
+	tx := &fakeTx{store: s, tenantID: tid, stage: stage, idempotency: idemStage}
 	if err := fn(ctx, tx); err != nil {
 		return err // staged copy dropped = rollback
 	}
@@ -173,19 +175,69 @@ func (s *FakeStore) InTenantTx(ctx context.Context, fn func(ctx context.Context,
 	s.db.mu.Lock()
 	s.db.rows = stage
 	s.db.mu.Unlock()
+	if len(tx.idempotency) > 0 {
+		if s.idempotency == nil {
+			s.idempotency = map[string]map[string]command.IdempotencyRecord{}
+		}
+		s.idempotency[tid] = tx.idempotency
+	}
 	s.outbox = append(s.outbox, tx.outbox...)
 	return nil
 }
 
 type fakeTx struct {
-	store    *FakeStore
-	tenantID string
-	stage    map[string]map[string]map[string]memRow
-	outbox   []event.Envelope
+	store       *FakeStore
+	tenantID    string
+	stage       map[string]map[string]map[string]memRow
+	idempotency map[string]command.IdempotencyRecord
+	outbox      []event.Envelope
 }
 
-func (t *fakeTx) CurrentVersion(_ context.Context, ent *registry.Entity, aggID string) (int64, error) {
-	return t.stage[t.tenantID][ent.Spec.Name][aggID].version, nil
+var (
+	_ command.RowReaderTx   = (*fakeTx)(nil)
+	_ command.IdempotencyTx = (*fakeTx)(nil)
+)
+
+func cloneIdempotencyMap(all map[string]map[string]command.IdempotencyRecord, tenantID string) map[string]command.IdempotencyRecord {
+	src := all[tenantID]
+	out := make(map[string]command.IdempotencyRecord, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func (t *fakeTx) CurrentRow(ctx context.Context, ent *registry.Entity, aggID string) (map[string]any, error) {
+	row, ok := t.stage[t.tenantID][ent.Spec.Name][aggID]
+	if !ok || !scopeVisible(ctx, row.scope) {
+		return nil, nil
+	}
+	out := make(map[string]any, len(row.vals))
+	for k, v := range row.vals {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (t *fakeTx) LookupIdempotency(_ context.Context, key string) (command.IdempotencyRecord, bool, error) {
+	rec, ok := t.idempotency[key]
+	return rec, ok, nil
+}
+
+func (t *fakeTx) RecordIdempotency(_ context.Context, rec command.IdempotencyRecord) error {
+	if t.idempotency == nil {
+		t.idempotency = map[string]command.IdempotencyRecord{}
+	}
+	t.idempotency[rec.Key] = rec
+	return nil
+}
+
+func (t *fakeTx) CurrentVersion(ctx context.Context, ent *registry.Entity, aggID string) (int64, error) {
+	row, ok := t.stage[t.tenantID][ent.Spec.Name][aggID]
+	if !ok || !scopeVisible(ctx, row.scope) {
+		return 0, nil
+	}
+	return row.version, nil
 }
 
 func (t *fakeTx) ApplyChange(ctx context.Context, ent *registry.Entity, op command.Op, aggID string, version int64, vals map[string]any) error {
@@ -199,11 +251,31 @@ func (t *fakeTx) ApplyChange(ctx context.Context, ent *registry.Entity, op comma
 		rows = map[string]memRow{}
 		entities[ent.Spec.Name] = rows
 	}
-	if op == command.OpDelete {
-		delete(rows, aggID)
+	switch op {
+	case command.OpDelete:
+		if existing, exists := rows[aggID]; exists && scopeVisible(ctx, existing.scope) {
+			delete(rows, aggID)
+		}
 		return nil
+	case command.OpCreate:
+		if existing, exists := rows[aggID]; exists {
+			return &fabriqerr.VersionConflictError{
+				Aggregate: ent.Spec.Name,
+				AggID:     aggID,
+				Expected:  0,
+				Actual:    existing.version,
+			}
+		}
+	case command.OpUpdate:
+		if existing, exists := rows[aggID]; !exists || !scopeVisible(ctx, existing.scope) {
+			return &fabriqerr.NotFoundError{Entity: ent.Spec.Name, ID: aggID}
+		}
 	}
-	rows[aggID] = memRow{vals: vals, version: version, scope: tenant.ScopeOrEmpty(ctx)}
+	rowScope := ""
+	if ent.Binding.HasColumn(registry.ColumnScope) {
+		rowScope = tenant.ScopeOrEmpty(ctx)
+	}
+	rows[aggID] = memRow{vals: vals, version: version, scope: rowScope}
 	return nil
 }
 
