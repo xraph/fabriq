@@ -90,7 +90,7 @@ func (t *Toolkit) recall(ctx context.Context, req RecallRequest) (ContextPack, e
 	}
 
 	// Pre-fuse the discovery channels to pick the highest-ranked seeds to expand.
-	seeds := topSeeds(fuse(channels, t.cfg.ChannelWeights), t.cfg.GraphSeeds)
+	seeds := topScoredSeeds(fuse(channels, t.cfg.ChannelWeights), t.cfg.GraphSeeds)
 
 	grefs, gw, err := t.graphChannel(ctx, seeds, req)
 	if err != nil {
@@ -166,11 +166,18 @@ func (t *Toolkit) recall(ctx context.Context, req RecallRequest) (ContextPack, e
 		}
 	}
 
-	// Altitude resolution: collapse the digest tree to a single layer before
-	// packing so a digest and the entities it covers never both surface. AltAuto
-	// lets the budget decide — descend to entities when their tokens fit, else
-	// climb to the tenant digest. dedupeByAltitude is a no-op when no digest
-	// items are present, so registries without digest_node are unaffected.
+	// Inline CAS hydration for digest_node candidates so agents receive
+	// summary text directly and budget packing counts real summary tokens.
+	dw, derr := t.enrichDigestItems(ctx, items)
+	if derr != nil {
+		return ContextPack{}, derr
+	}
+	warnings = append(warnings, dw...)
+
+	// Altitude resolution: collapse the digest tree to a single layer (or
+	// foveated focal-zoom mix) before packing so a digest and the entities it
+	// covers never both surface. AltAuto lets the budget decide — descend to
+	// entities when their tokens fit, else climb to scope or tenant digest.
 	alt := req.Altitude
 	if alt == AltAuto {
 		alt = t.cfg.Altitude
@@ -184,9 +191,20 @@ func (t *Toolkit) recall(ctx context.Context, req RecallRequest) (ContextPack, e
 			backboneTokens += it.Tokens
 		}
 	}
-	items = dedupeByAltitude(items, resolveAltitude(alt, entityTokens, backboneTokens, req.Budget))
+	resolved := resolveAltitude(alt, entityTokens, backboneTokens, req.Budget)
+	if resolved == AltFoveated {
+		items = dedupeFoveated(items, t.cfg.FocalEntities)
+	} else {
+		items = dedupeByAltitude(items, resolved)
+	}
 
-	kept, omitted, used := pack(items, req.Budget)
+	var kept []ContextItem
+	var omitted, used int
+	if resolved == AltFoveated || t.cfg.SkipOversized {
+		kept, omitted, used = packSkipFit(items, req.Budget)
+	} else {
+		kept, omitted, used = pack(items, req.Budget)
+	}
 	return ContextPack{Items: kept, Omitted: omitted, Tokens: used, Warnings: warnings}, nil
 }
 

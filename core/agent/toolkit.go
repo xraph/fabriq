@@ -44,6 +44,8 @@ type Config struct {
 	GraphReverse   bool               // expand incoming (reverse) edges too; default false
 	Write          WritePolicy        // agent write allowlist; empty = no writes
 	Altitude       Altitude           // distillation layer to surface (default AltAuto: budget decides)
+	FocalEntities  int                // top-N raw entities kept verbatim in AltFoveated (default 3)
+	SkipOversized  bool               // skip items exceeding remaining budget rather than stopping early
 	CAS            blob.CAS           // content-addressed store for digest summaries (optional; nil = no CAS-backed ops)
 }
 

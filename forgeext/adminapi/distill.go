@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -28,9 +29,27 @@ type distillNode struct {
 	ContentHash string `json:"contentHash"`
 	// SemHash is the 16-hex SimHash fingerprint of the node's summary embedding.
 	SemHash string `json:"semHash"`
+	// ChildCount is the number of immediate children recorded on this node.
+	ChildCount int `json:"childCount,omitempty"`
+	// Tokens is the cached summary token count.
+	Tokens int64 `json:"tokens,omitempty"`
+	// Unchanged is true when knownHashes matched this node's ContentHash.
+	Unchanged bool `json:"unchanged,omitempty"`
 	// Summary is the node's summary text when surfaced; usually empty in the map
 	// (see distillNode docs) — use the node drill-down endpoint for full text.
 	Summary string `json:"summary,omitempty"`
+}
+
+// distillResolveMatch is one SemHash neighbor hit in GET {base}/distill/resolve/:hash.
+type distillResolveMatch struct {
+	Node        distillNode `json:"node"`
+	HammingBits int         `json:"hammingBits"`
+}
+
+// distillResolveResponse is the payload for GET {base}/distill/resolve/:hash.
+type distillResolveResponse struct {
+	Exact *distillNode          `json:"exact,omitempty"`
+	Near  []distillResolveMatch `json:"near"`
 }
 
 // distillMapResponse is the payload for GET {BasePath}/distill/map: the tenant
@@ -49,7 +68,11 @@ type distillMapResponse struct {
 // summary text.
 type distillChild struct {
 	ID          string `json:"id"`
+	Level       int    `json:"level"`
 	Kind        string `json:"kind"`
+	Scope       string `json:"scope,omitempty"`
+	ChildCount  int    `json:"childCount"`
+	Tokens      int64  `json:"tokens,omitempty"`
 	Summary     string `json:"summary"`
 	ContentHash string `json:"contentHash"`
 	SemHash     string `json:"semHash"`
@@ -96,7 +119,16 @@ func (c *adminController) registerDistillRoutes(r forge.Router) error {
 		forge.WithSummary("Drill into one digest node and its immediate children"),
 		forge.WithTags("Fabriq", "Admin"),
 	}, routeOpts...)
-	return r.GET(base+"/distill/node/:id", c.handleDistillNode, nodeOpts...)
+	if err := r.GET(base+"/distill/node/:id", c.handleDistillNode, nodeOpts...); err != nil {
+		return err
+	}
+
+	resolveOpts := append([]forge.RouteOption{
+		forge.WithName("fabriq.admin.distill.resolve"),
+		forge.WithSummary("Resolve a ContentHash (exact) or 16-hex SemHash (nearest neighbors)"),
+		forge.WithTags("Fabriq", "Admin"),
+	}, routeOpts...)
+	return r.GET(base+"/distill/resolve/:hash", c.handleDistillResolve, resolveOpts...)
 }
 
 // buildToolkit constructs an agent.Toolkit over the resolved fabric, registry,
@@ -151,7 +183,19 @@ func (c *adminController) handleDistillMap(ctx forge.Context) error {
 		return forge.InternalError(err)
 	}
 
-	lines, mapErr := tk.Map(ctx.Request().Context(), agent.MapRequest{})
+	q := ctx.Request().URL.Query()
+	scope := strings.TrimSpace(q.Get("scope"))
+	var knownHashes map[string]string
+	if rawKnown := strings.TrimSpace(q.Get("knownHashes")); rawKnown != "" {
+		if uerr := json.Unmarshal([]byte(rawKnown), &knownHashes); uerr != nil {
+			return forge.BadRequest("query param 'knownHashes' must be valid JSON object: " + uerr.Error())
+		}
+	}
+
+	lines, mapErr := tk.Map(ctx.Request().Context(), agent.MapRequest{
+		Scope:       scope,
+		KnownHashes: knownHashes,
+	})
 	if mapErr != nil {
 		return renderError(ctx, mapErr)
 	}
@@ -164,6 +208,36 @@ func (c *adminController) handleDistillMap(ctx forge.Context) error {
 		RootID: agent.TenantRootID(),
 		Nodes:  nodes,
 	})
+}
+
+func (c *adminController) handleDistillResolve(ctx forge.Context) error {
+	if !c.distillConfigured() {
+		return c.distillNotConfigured(ctx)
+	}
+	hash := strings.TrimSpace(ctx.Param("hash"))
+	if hash == "" {
+		return forge.BadRequest("path param 'hash' is required")
+	}
+	tk, err := c.buildToolkit()
+	if err != nil {
+		return forge.InternalError(err)
+	}
+	res, rerr := tk.Resolve(ctx.Request().Context(), hash)
+	if rerr != nil {
+		return renderError(ctx, rerr)
+	}
+	out := distillResolveResponse{Near: make([]distillResolveMatch, 0, len(res.Near))}
+	if res.Exact != nil {
+		n := mapLineToNode(*res.Exact)
+		out.Exact = &n
+	}
+	for _, m := range res.Near {
+		out.Near = append(out.Near, distillResolveMatch{
+			Node:        mapLineToNode(m.Node),
+			HammingBits: m.HammingBits,
+		})
+	}
+	return ctx.JSON(http.StatusOK, out)
 }
 
 // handleDistillNode serves GET {BasePath}/distill/node/:id.
@@ -197,7 +271,11 @@ func (c *adminController) handleDistillNode(ctx forge.Context) error {
 	for _, ch := range view.Children {
 		children = append(children, distillChild{
 			ID:          ch.ID,
+			Level:       ch.Level,
 			Kind:        ch.Kind,
+			Scope:       ch.Scope,
+			ChildCount:  ch.ChildCount,
+			Tokens:      ch.Tokens,
 			Summary:     ch.Summary,
 			ContentHash: ch.ContentHash,
 			SemHash:     ch.SemHash,
@@ -220,6 +298,9 @@ func mapLineToNode(ln agent.MapLine) distillNode {
 		Scope:       ln.Scope,
 		ContentHash: ln.ContentHash,
 		SemHash:     ln.SemHash,
+		ChildCount:  ln.ChildCount,
+		Tokens:      ln.Tokens,
+		Unchanged:   ln.Unchanged,
 		Summary:     ln.Summary,
 	}
 }

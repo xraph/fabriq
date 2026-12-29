@@ -225,3 +225,111 @@ func TestDistillNode_NotFound(t *testing.T) {
 		t.Fatalf("status = %d, want 404, body = %s", resp.StatusCode, body)
 	}
 }
+
+func TestDistillMap_KnownHashesAndScope(t *testing.T) {
+	world := buildDistillWorld(t)
+	e := fakeBackedAdminExt(t, world)
+	srv := buildServer(t, e)
+	defer srv.Close()
+
+	resp := get(t, srv, `/admin/distill/map?scope=tools&knownHashes=%7B%22digest:1:scope:category:tools%22:%22ch-scope%22%7D`)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 200, body = %s", resp.StatusCode, body)
+	}
+	var got distillMapResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got.Nodes) != 2 {
+		t.Fatalf("expected 2 scoped nodes (scope + root), got %+v", got.Nodes)
+	}
+	if !got.Nodes[0].Unchanged {
+		t.Fatalf("expected scope node to be marked unchanged, got %+v", got.Nodes[0])
+	}
+	if got.Nodes[1].Unchanged {
+		t.Fatalf("expected root node to be changed, got %+v", got.Nodes[1])
+	}
+
+	// Bad knownHashes JSON returns 400.
+	badResp := get(t, srv, `/admin/distill/map?knownHashes=not-json`)
+	defer badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad knownHashes status = %d, want 400", badResp.StatusCode)
+	}
+}
+
+func TestDistillNode_EnrichedChildMetadata(t *testing.T) {
+	world := buildDistillWorld(t)
+	e := fakeBackedAdminExt(t, world)
+	srv := buildServer(t, e)
+	defer srv.Close()
+
+	resp := get(t, srv, "/admin/distill/node/digest:2:tenant")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var got distillNodeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.Node.ChildCount != 1 {
+		t.Fatalf("expected root childCount=1, got %+v", got.Node)
+	}
+	if got.Children[0].Level != agent.LevelScope || got.Children[0].ChildCount != 1 || got.Children[0].Scope != "tools" {
+		t.Fatalf("expected enriched scope child metadata, got %+v", got.Children[0])
+	}
+}
+
+func TestDistillResolve_ExactNearAndNotConfigured(t *testing.T) {
+	world := buildDistillWorld(t)
+	e := fakeBackedAdminExt(t, world)
+	srv := buildServer(t, e)
+	defer srv.Close()
+
+	// Exact ContentHash lookup.
+	resp := get(t, srv, "/admin/distill/resolve/ch-scope")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("exact status = %d, want 200, body = %s", resp.StatusCode, body)
+	}
+	var exactGot distillResolveResponse
+	if err := json.NewDecoder(resp.Body).Decode(&exactGot); err != nil {
+		t.Fatalf("decode exact: %v", err)
+	}
+	if exactGot.Exact == nil || exactGot.Exact.ID != agent.ScopeID("category", "tools") {
+		t.Fatalf("unexpected exact match: %+v", exactGot)
+	}
+	if exactGot.Near == nil {
+		t.Fatal("near must be non-nil slice")
+	}
+
+	// Near SemHash lookup.
+	nearResp := get(t, srv, "/admin/distill/resolve/0000000000000001")
+	defer nearResp.Body.Close()
+	if nearResp.StatusCode != http.StatusOK {
+		t.Fatalf("near status = %d, want 200", nearResp.StatusCode)
+	}
+	var nearGot distillResolveResponse
+	if err := json.NewDecoder(nearResp.Body).Decode(&nearGot); err != nil {
+		t.Fatalf("decode near: %v", err)
+	}
+	if len(nearGot.Near) != 3 {
+		t.Fatalf("expected 3 near SemHash matches, got %+v", nearGot.Near)
+	}
+
+	// Not configured returns 501.
+	ncWorld := buildTestWorld(t)
+	ncExt := fakeBackedAdminExt(t, ncWorld)
+	ncSrv := buildServer(t, ncExt)
+	defer ncSrv.Close()
+	ncResp := get(t, ncSrv, "/admin/distill/resolve/ch-scope")
+	defer ncResp.Body.Close()
+	if ncResp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("unconfigured resolve status = %d, want 501", ncResp.StatusCode)
+	}
+}

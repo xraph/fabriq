@@ -52,6 +52,7 @@ type DistillConfig struct {
 	SummarizerInputBudget int              // max child-summary tokens before a node splits (adaptive depth)
 	MaxFanIn              int              // max children before a node splits (adaptive depth backstop)
 	ClusterSubBits        int              // prefix-bit increment per split level (Δ)
+	NearDupHammingBits    int              // >0 enables tenant-scoped SemHash near-dup L0 summary reuse
 	Tokenizer             func(string) int // summary token counter; nil = whitespace-word default
 	Clusterer             Clusterer        // nil = default SimHashClusterer from ClusterBits/ProbeRadius
 }
@@ -115,6 +116,7 @@ type Distiller struct {
 	planes    [64][]float32
 	obs       DistillObserver // optional; nil = no instrumentation
 	clusterer Clusterer
+	nearDup   *nearDupIndex
 }
 
 // SetObserver attaches an optional DistillObserver for metrics/audit. Pass nil
@@ -135,6 +137,9 @@ func NewDistiller(fab query.Fabric, reg *registry.Registry, emb Embedder, sum Su
 	if emb.Dims() != cfg.VectorDims {
 		return nil, fmt.Errorf("agent: distiller embedder dims %d != configured %d", emb.Dims(), cfg.VectorDims)
 	}
+	if err := ensureDistillableDigestEntity(reg); err != nil {
+		return nil, fmt.Errorf("agent: auto-register %s: %w", DigestEntity, err)
+	}
 	clusterer := cfg.Clusterer
 	if clusterer == nil {
 		clusterer = NewSimHashClusterer(cfg.ClusterBits, cfg.ProbeRadius)
@@ -143,6 +148,7 @@ func NewDistiller(fab query.Fabric, reg *registry.Registry, emb Embedder, sum Su
 		fab: fab, reg: reg, emb: emb, sum: sum, guard: guard, cas: cas, cfg: cfg,
 		planes:    NewSemPlanes(cfg.VectorDims, cfg.SemSeed),
 		clusterer: clusterer,
+		nearDup:   newNearDupIndex(),
 	}, nil
 }
 
@@ -283,6 +289,23 @@ func (d *Distiller) prepareL0(ctx context.Context, entity, id string, vals map[s
 		return persistArgs{}, "", false, nil
 	}
 
+	// Optional tenant-isolated SemHash near-dup collapse (runs ONLY on the
+	// already-guarded text so unguarded PII is never embedded or matched).
+	donorText, donorHash, donorVec, srcSem, ndHit := d.tryNearDupReuse(ctx, entity, gi.Text, fetchDonorVector)
+	if ndHit {
+		args := persistArgs{
+			id: nodeID, level: LevelEntity, kind: KindEntityNode,
+			sourceKind: entity, sourceID: id,
+			contentHash:      newContentHash,
+			reuseSummaryHash: donorHash,
+			reuseVector:      donorVec,
+			sourceSemHash:    srcSem,
+			parents:          d.l0Parents(spec, vals),
+		}
+		args.summaryText = donorText
+		return args, donorText, true, nil
+	}
+
 	budget := spec.Budget
 	if budget <= 0 {
 		budget = d.cfg.Budget
@@ -310,8 +333,9 @@ func (d *Distiller) prepareL0(ctx context.Context, entity, id string, vals map[s
 	args := persistArgs{
 		id: nodeID, level: LevelEntity, kind: KindEntityNode,
 		sourceKind: entity, sourceID: id,
-		contentHash: newContentHash,
-		parents:     d.l0Parents(spec, vals),
+		contentHash:   newContentHash,
+		sourceSemHash: srcSem,
+		parents:       d.l0Parents(spec, vals),
 	}
 	args.summaryText = ge.Text
 	return args, ge.Text, true, nil
@@ -350,6 +374,7 @@ type persistArgs struct {
 	contentHash      string
 	reuseSummaryHash string
 	reuseVector      []float32 // non-nil → skip the Embed call; still upserted as this node's vector
+	sourceSemHash    uint64    // guarded source SemHash for near-dup index updates
 	parents          []string
 	children         []string // ChildIDs for internal (rollup) nodes; nil for L0 leaves
 }
@@ -409,6 +434,9 @@ func (d *Distiller) persistSummaryVec(ctx context.Context, args persistArgs, vec
 	}
 	if err := d.fab.Vector().Upsert(ctx, DigestEntity, args.id, vec, nil); err != nil {
 		return fmt.Errorf("agent: vector upsert %s: %w", args.id, err)
+	}
+	if d.cfg.NearDupHammingBits > 0 && args.level == LevelEntity {
+		d.nearDup.record(tenantOf(ctx), args.sourceKind, args.id, hash, args.sourceSemHash)
 	}
 	for _, pid := range args.parents {
 		if err := d.linkChild(ctx, pid, args.id); err != nil {
@@ -504,6 +532,7 @@ func (d *Distiller) DeleteL0(ctx context.Context, entity, id string) (bool, erro
 	if err := d.deleteNode(ctx, nodeID); err != nil {
 		return false, err
 	}
+	d.nearDup.remove(tenantOf(ctx), entity, nodeID)
 	return true, nil
 }
 
@@ -730,7 +759,12 @@ func asInt64(v any) int64 {
 
 func asStrings(v any) []string {
 	if s, ok := v.([]string); ok {
-		return s
+		if len(s) == 0 {
+			return nil
+		}
+		cp := make([]string, len(s))
+		copy(cp, s)
+		return cp
 	}
 	return nil
 }

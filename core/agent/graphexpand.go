@@ -63,10 +63,12 @@ func topSeeds(fused []scoredRef, n int) []ref {
 	return out
 }
 
-// graphChannel expands the given seeds one hop (or Hops hops) along each seed
-// entity's declared edges (forward) and, when cfg.GraphReverse is set, along
-// edges that point at the seed entity (reverse). Neighbours are deduped.
-func (t *Toolkit) graphChannel(ctx context.Context, seeds []ref, req RecallRequest) ([]ref, []string, error) {
+// graphChannel expands the given scored seeds one hop (or Hops hops) along
+// each seed entity's declared edges (forward) and, when cfg.GraphReverse is
+// set, along edges that point at the seed entity (reverse). Neighbours are
+// ranked by hub-penalized specificity score so convergent causal paths beat
+// super-hub fan-out noise.
+func (t *Toolkit) graphChannel(ctx context.Context, seeds []scoredRef, req RecallRequest) ([]ref, []string, error) {
 	if len(seeds) == 0 {
 		return nil, nil, nil
 	}
@@ -79,22 +81,18 @@ func (t *Toolkit) graphChannel(ctx context.Context, seeds []ref, req RecallReque
 		revIdx = t.revEdges
 	}
 
-	seen := map[ref]struct{}{}
-	var refs []ref
+	scores := map[ref]float64{}
 	var warnings []string
 
-	add := func(entity string, ids []string) {
+	add := func(entity string, ids []string, seedScore float64) {
+		weight := hubPenaltyWeight(seedScore, len(ids))
 		for _, id := range ids {
 			nr := ref{Entity: entity, ID: id}
-			if _, ok := seen[nr]; ok {
-				continue
-			}
-			seen[nr] = struct{}{}
-			refs = append(refs, nr)
+			scores[nr] += weight
 		}
 	}
 
-	expand := func(seed ref, seedLabel, rel, targetLabel, targetEntity string, reverse bool) error {
+	expand := func(seed scoredRef, seedLabel, rel, targetLabel, targetEntity string, reverse bool) error {
 		cypher := expansionCypher(seedLabel, rel, targetLabel, hops, reverse)
 		var ids []string
 		if err := t.fab.Graph().Query(ctx, cypher, map[string]any{"id": seed.ID}, &ids); err != nil {
@@ -108,7 +106,7 @@ func (t *Toolkit) graphChannel(ctx context.Context, seeds []ref, req RecallReque
 			warnings = append(warnings, fmt.Sprintf("graph channel failed for %s-[:%s]: %v", seed.Entity, rel, err))
 			return nil
 		}
-		add(targetEntity, ids)
+		add(targetEntity, ids, seed.score)
 		return nil
 	}
 
@@ -138,5 +136,5 @@ func (t *Toolkit) graphChannel(ctx context.Context, seeds []ref, req RecallReque
 			}
 		}
 	}
-	return refs, warnings, nil
+	return rankGraphRefs(scores), warnings, nil
 }

@@ -23,6 +23,7 @@ type Tool struct {
 // the four read primitives: vector_similar, search, graph_traverse, get.
 // Phase 3 adds the guarded write tool: remember.
 // Phase 4 adds the context-distillation tools: map, digest, resolve.
+// DX additions add describe_fabric and reground.
 func (t *Toolkit) Tools() []Tool {
 	return []Tool{
 		t.recallTool(),
@@ -34,6 +35,8 @@ func (t *Toolkit) Tools() []Tool {
 		t.mapTool(),
 		t.digestTool(),
 		t.resolveTool(),
+		t.describeFabricTool(),
+		t.regroundTool(),
 	}
 }
 
@@ -49,15 +52,37 @@ func (t *Toolkit) recallTool() Tool {
     "budget": {"type": "integer", "description": "token budget for the returned pack"},
     "entities": {"type": "array", "items": {"type": "string"}, "description": "entity types to recall from"},
     "k": {"type": "integer", "description": "candidates per channel (default 24)"},
-    "hops": {"type": "integer", "description": "graph expansion depth (default 1)"}
+    "hops": {"type": "integer", "description": "graph expansion depth (default 1)"},
+    "altitude": {"type": "string", "enum": ["auto", "entity", "scope", "tenant", "foveated"], "description": "distillation layer strategy"},
+    "format": {"type": "string", "enum": ["json", "markdown", "xml"], "description": "optional prompt rendering format"}
   }
 }`),
 		Handler: func(ctx context.Context, args json.RawMessage) (any, error) {
-			var req RecallRequest
-			if err := json.Unmarshal(args, &req); err != nil {
+			var wrapped struct {
+				RecallRequest
+				Format string `json:"format,omitempty"`
+			}
+			if err := json.Unmarshal(args, &wrapped); err != nil {
 				return nil, fmt.Errorf("agent: recall args: %w", err)
 			}
-			return t.Recall(ctx, req)
+			pack, err := t.Recall(ctx, wrapped.RecallRequest)
+			if err != nil {
+				return nil, err
+			}
+			switch wrapped.Format {
+			case "markdown":
+				return struct {
+					Pack      ContextPack `json:"pack"`
+					Formatted string      `json:"formatted"`
+				}{Pack: pack, Formatted: pack.FormatMarkdown(WithRegistry(t.reg))}, nil
+			case "xml":
+				return struct {
+					Pack      ContextPack `json:"pack"`
+					Formatted string      `json:"formatted"`
+				}{Pack: pack, Formatted: pack.FormatXML(WithRegistry(t.reg))}, nil
+			default:
+				return pack, nil
+			}
 		},
 	}
 }
@@ -244,6 +269,87 @@ func (t *Toolkit) resolveTool() Tool {
 				return nil, fmt.Errorf("agent: resolve args: %w", err)
 			}
 			return t.Resolve(ctx, a.Hash)
+		},
+	}
+}
+
+type fabricEntityDesc struct {
+	Name            string   `json:"name"`
+	Kind            string   `json:"kind"`
+	System          bool     `json:"system,omitempty"`
+	Columns         []string `json:"columns,omitempty"`
+	GraphNode       string   `json:"graphNode,omitempty"`
+	Edges           []string `json:"edges,omitempty"`
+	SearchFields    []string `json:"searchFields,omitempty"`
+	EmbedEnabled    bool     `json:"embedEnabled,omitempty"`
+	DistillScopes   []string `json:"distillScopes,omitempty"`
+	AllowedWriteOps []string `json:"allowedWriteOps,omitempty"`
+}
+
+func (t *Toolkit) describeFabricTool() Tool {
+	return Tool{
+		Name:        "describe_fabric",
+		Description: "Introspect registered entities, columns, graph edges, AI capabilities (search/embed/distill), and allowed write operations.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+		Handler: func(_ context.Context, _ json.RawMessage) (any, error) {
+			all := t.reg.All()
+			out := make([]fabricEntityDesc, 0, len(all))
+			for _, ent := range all {
+				edges := make([]string, 0, len(ent.Spec.Edges))
+				for _, e := range ent.Spec.Edges {
+					edges = append(edges, fmt.Sprintf("%s->%s", e.Rel, e.Target))
+				}
+				ops := make([]string, 0, len(t.cfg.Write.Allow[ent.Spec.Name]))
+				for _, op := range t.cfg.Write.Allow[ent.Spec.Name] {
+					ops = append(ops, formatOp(op))
+				}
+				var distillScopes []string
+				if ent.Spec.Distill != nil {
+					distillScopes = ent.Spec.Distill.Scopes
+				}
+				var cols []string
+				if ent.Binding != nil {
+					cols = ent.Binding.Columns
+				}
+				out = append(out, fabricEntityDesc{
+					Name:            ent.Spec.Name,
+					Kind:            ent.Spec.Kind.String(),
+					System:          ent.Spec.Name == DigestEntity,
+					Columns:         cols,
+					GraphNode:       ent.Spec.GraphNode,
+					Edges:           edges,
+					SearchFields:    ent.Spec.Search.Fields,
+					EmbedEnabled:    ent.Spec.Embed != nil,
+					DistillScopes:   distillScopes,
+					AllowedWriteOps: ops,
+				})
+			}
+			return map[string]any{"entities": out}, nil
+		},
+	}
+}
+
+func (t *Toolkit) regroundTool() Tool {
+	return Tool{
+		Name:        "reground",
+		Description: "Incrementally re-ground on what changed in the distillation Merkle tree since a previous session cursor.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"cursor":{"type":"string","description":"opaque cursor from a previous reground call"},"scope":{"type":"string","description":"optional scope_id filter"},"budget":{"type":"integer","description":"optional token budget for changed summaries"}}}`),
+		Handler: func(ctx context.Context, args json.RawMessage) (any, error) {
+			var a struct {
+				Cursor string `json:"cursor,omitempty"`
+				Scope  string `json:"scope,omitempty"`
+				Budget int    `json:"budget,omitempty"`
+			}
+			if len(args) > 0 {
+				if err := json.Unmarshal(args, &a); err != nil {
+					return nil, fmt.Errorf("agent: reground args: %w", err)
+				}
+			}
+			sess, err := t.ResumeSession(a.Cursor)
+			if err != nil {
+				return nil, err
+			}
+			return sess.Reground(ctx, RegroundRequest{Scope: a.Scope, Budget: a.Budget})
 		},
 	}
 }

@@ -80,7 +80,7 @@ func runAppOptions() []cli.RunAppOption {
 		// app.Start() every store first, so disable it and ship ours.
 		cli.WithDisableMigrationCommands(),
 		cli.WithExtraCommands(
-			migrateCommand(), inspectCommand(), rebuildCommand(), reconcileCommand(), tenantCommand(), analyticsCommand(),
+			migrateCommand(), inspectCommand(), rebuildCommand(), reconcileCommand(), tenantCommand(), analyticsCommand(), aiCommand(),
 		),
 	}
 }

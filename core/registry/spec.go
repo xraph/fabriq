@@ -187,6 +187,10 @@ type EntitySpec struct {
 	// distilled. The distillation layer supplies the Summarizer/Guard.
 	Distill *DistillSpec
 
+	// AI is a DRY shorthand that opts the entity into Search, Embed, and
+	// Distill in one declaration. Explicit Search/Embed/Distill specs win.
+	AI *AISpec
+
 	// Analytics opts the entity into the cross-tenant analytics sink. Nil
 	// (the zero value) means the entity is NEVER co-located in the shared
 	// analytics store — deny-by-default. When set, only the declared fields

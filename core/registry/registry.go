@@ -68,7 +68,7 @@ func New(opts ...Option) *Registry {
 // validateAndBind runs all spec validation and computes the Binding. It takes
 // no lock and does not mutate the registry — the shared prep for Register and
 // Replace.
-func (r *Registry) validateAndBind(spec EntitySpec) (*Binding, error) {
+func (r *Registry) validateAndBind(spec *EntitySpec) (*Binding, error) {
 	if spec.Name == "" {
 		return nil, fmt.Errorf("fabriq: entity spec has empty name")
 	}
@@ -76,9 +76,12 @@ func (r *Registry) validateAndBind(spec EntitySpec) (*Binding, error) {
 		return nil, fmt.Errorf("fabriq: entity %q: KindDocument requires a CRDT spec", spec.Name)
 	}
 
-	binding, err := bind(spec, r.tablePrefix)
+	binding, err := bind(*spec, r.tablePrefix)
 	if err != nil {
 		return nil, err
+	}
+	if aerr := expandAISpec(spec, binding); aerr != nil {
+		return nil, aerr
 	}
 
 	if spec.GraphNode == "" && len(spec.Edges) > 0 {
@@ -184,7 +187,7 @@ func (r *Registry) validateAndBind(spec EntitySpec) (*Binding, error) {
 // Register compiles and validates a spec. Cross-entity references (edge
 // targets) are checked in Validate once all entities are registered.
 func (r *Registry) Register(spec EntitySpec) error {
-	binding, err := r.validateAndBind(spec)
+	binding, err := r.validateAndBind(&spec)
 	if err != nil {
 		return err
 	}
@@ -215,7 +218,7 @@ func (r *Registry) Register(spec EntitySpec) error {
 // (static) entity, is an error — statics are compile-time and keep the
 // "register before Open" contract.
 func (r *Registry) Replace(spec EntitySpec) error {
-	binding, err := r.validateAndBind(spec)
+	binding, err := r.validateAndBind(&spec)
 	if err != nil {
 		return err
 	}

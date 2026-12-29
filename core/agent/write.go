@@ -51,6 +51,21 @@ func parseOp(s string) (command.Op, bool) {
 	return 0, false
 }
 
+func formatOp(op command.Op) string {
+	switch op {
+	case command.OpCreate:
+		return "create"
+	case command.OpUpdate:
+		return "update"
+	case command.OpUpsert:
+		return "upsert"
+	case command.OpDelete:
+		return "delete"
+	default:
+		return fmt.Sprintf("op(%d)", int(op))
+	}
+}
+
 // decodePayload turns agent JSON into the entity's command payload: a typed
 // model pointer for Go-model entities, or a map for dynamic entities.
 func (t *Toolkit) decodePayload(entity string, raw json.RawMessage) (any, error) {

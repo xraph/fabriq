@@ -30,6 +30,8 @@ type MapLine struct {
 	Scope       string `json:"scope,omitempty"`
 	ContentHash string `json:"contentHash"`
 	SemHash     string `json:"semHash"`
+	ChildCount  int    `json:"childCount,omitempty"`
+	Tokens      int64  `json:"tokens,omitempty"`
 	Unchanged   bool   `json:"unchanged,omitempty"`
 	Summary     string `json:"summary,omitempty"`
 }
@@ -116,7 +118,11 @@ func (t *Toolkit) Map(ctx context.Context, req MapRequest) ([]MapLine, error) {
 // a CAS (otherwise empty).
 type DigestChild struct {
 	ID          string `json:"id"`
+	Level       int    `json:"level"`
 	Kind        string `json:"kind"`
+	Scope       string `json:"scope,omitempty"`
+	ChildCount  int    `json:"childCount,omitempty"`
+	Tokens      int64  `json:"tokens,omitempty"`
 	Summary     string `json:"summary"`
 	ContentHash string `json:"contentHash"`
 	SemHash     string `json:"semHash"`
@@ -209,6 +215,8 @@ func mapLineFromRow(row digestRow) MapLine {
 		Scope:       row.ScopeID,
 		ContentHash: row.ContentHash,
 		SemHash:     row.SemHash,
+		ChildCount:  len(row.ChildIDs),
+		Tokens:      row.Tokens,
 	}
 }
 
@@ -296,7 +304,11 @@ func (t *Toolkit) Digest(ctx context.Context, nodeID string) (DigestView, error)
 		}
 		children = append(children, DigestChild{
 			ID:          crow.ID,
+			Level:       crow.Level,
 			Kind:        crow.Kind,
+			Scope:       crow.ScopeID,
+			ChildCount:  len(crow.ChildIDs),
+			Tokens:      crow.Tokens,
 			Summary:     childSummary,
 			ContentHash: crow.ContentHash,
 			SemHash:     crow.SemHash,

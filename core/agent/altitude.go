@@ -20,7 +20,73 @@ const (
 	AltScope
 	// AltTenant surfaces the single tenant-root digest node.
 	AltTenant
+	// AltFoveated keeps top-scoring raw entities verbatim ("focal zoom") while
+	// compressing peripheral entities into their L1 scope/cluster digests.
+	AltFoveated
 )
+
+// String returns the canonical lowercase name of the altitude level.
+func (a Altitude) String() string {
+	switch a {
+	case AltAuto:
+		return "auto"
+	case AltEntity:
+		return "entity"
+	case AltScope:
+		return "scope"
+	case AltTenant:
+		return "tenant"
+	case AltFoveated:
+		return "foveated"
+	default:
+		return fmt.Sprintf("altitude(%d)", int(a))
+	}
+}
+
+// MarshalJSON encodes Altitude as its canonical string name.
+func (a Altitude) MarshalJSON() ([]byte, error) {
+	return json.Marshal(a.String())
+}
+
+// UnmarshalJSON decodes Altitude from either its canonical string name
+// ("auto"|"entity"|"scope"|"tenant"|"foveated") or legacy integer (0..4).
+func (a *Altitude) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		parsed, ok := parseAltitudeString(s)
+		if !ok {
+			return fmt.Errorf("agent: unknown altitude %q", s)
+		}
+		*a = parsed
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(data, &n); err != nil {
+		return fmt.Errorf("agent: invalid altitude %s", string(data))
+	}
+	if n < int(AltAuto) || n > int(AltFoveated) {
+		return fmt.Errorf("agent: altitude %d out of range", n)
+	}
+	*a = Altitude(n)
+	return nil
+}
+
+func parseAltitudeString(s string) (Altitude, bool) {
+	switch s {
+	case "", "auto":
+		return AltAuto, true
+	case "entity":
+		return AltEntity, true
+	case "scope":
+		return AltScope, true
+	case "tenant":
+		return AltTenant, true
+	case "foveated":
+		return AltFoveated, true
+	default:
+		return AltAuto, false
+	}
+}
 
 // resolveAltitude returns the effective Altitude. For AltAuto the budget drives
 // descent: entities when they fit, else the backbone (scope/cluster) tier when it
