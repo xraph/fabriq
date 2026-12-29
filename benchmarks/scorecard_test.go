@@ -169,13 +169,12 @@ func TestScorecard_RelayCrashRedeliveryIdempotency(t *testing.T) {
 	}
 
 	// 80 additional deterministic updates and deletes (100 committed events total).
+	activeIDs := slices.Clone(ids)
 	for step := 0; step < 80; step++ {
-		id := ids[rng.IntN(len(ids))]
+		idx := rng.IntN(len(activeIDs))
+		id := activeIDs[idx]
 		st := truth[id]
-		if st.deleted {
-			continue
-		}
-		if rng.IntN(8) == 0 {
+		if len(activeIDs) > 1 && rng.IntN(8) == 0 {
 			if _, execErr := exec.Exec(ctx, command.Command{
 				Entity: "widget",
 				Op:     command.OpDelete,
@@ -185,6 +184,7 @@ func TestScorecard_RelayCrashRedeliveryIdempotency(t *testing.T) {
 			}
 			st.deleted = true
 			truth[id] = st
+			activeIDs = slices.Delete(activeIDs, idx, idx+1)
 			continue
 		}
 		newName := fmt.Sprintf("widget-%s-r%d", id, step)
@@ -209,8 +209,8 @@ func TestScorecard_RelayCrashRedeliveryIdempotency(t *testing.T) {
 	}
 
 	outbox := world.Store.Outbox()
-	if len(outbox) == 0 {
-		t.Fatal("expected non-empty outbox")
+	if len(outbox) != 100 {
+		t.Fatalf("outbox len = %d, want 100 committed events", len(outbox))
 	}
 
 	graphSrc := &replaySource{envelopes: outbox, dupEvery: 7}
@@ -283,13 +283,20 @@ func TestScorecard_RelayCrashRedeliveryIdempotency(t *testing.T) {
 	for id, st := range truth {
 		node, ok := world.Graph.Node(graphName, "Widget", id)
 		sdoc, sok := allSearch[id]
+		var relRow scorecardWidget
+		relErr := world.Rel.Get(ctx, "widget", id, &relRow)
 
 		if st.deleted {
-			if ok || sok {
+			if relErr == nil || ok || sok {
 				drifts++
-				t.Errorf("deleted aggregate %s still present: graph=%v search=%v", id, ok, sok)
+				t.Errorf("deleted aggregate %s still present: relErr=%v graph=%v search=%v", id, relErr, ok, sok)
 			}
 			continue
+		}
+		if relErr != nil || relRow.Version != st.version || relRow.Name != st.name || relRow.Status != st.status {
+			drifts++
+			t.Errorf("relational drift for %s: err=%v row=%+v want ver=%d name=%s status=%s",
+				id, relErr, relRow, st.version, st.name, st.status)
 		}
 		if !ok || node.Version != st.version || node.Props["name"] != st.name || node.Props["status"] != st.status {
 			drifts++
