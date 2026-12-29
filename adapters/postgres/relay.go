@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/xraph/grove/drivers/pgdriver"
@@ -23,6 +24,82 @@ import (
 // only the links past the cap are dropped.
 const maxBatchLinks = 128
 
+// DrainMetrics reports timing and row counts for one relay drain cycle.
+type DrainMetrics struct {
+	BatchSize       int
+	Published       int
+	Err             error
+	TotalDuration   time.Duration
+	PublishDuration time.Duration
+	MarkDuration    time.Duration
+	WakeReason      string
+}
+
+// RelaySnapshot holds point-in-time counters for relay drain performance.
+type RelaySnapshot struct {
+	Batches             int64
+	BatchErrors         int64
+	EmptyPolls          int64
+	Published           int64
+	NotifyWakeups       int64
+	PollWakeups         int64
+	LastBatchSize       int
+	LastBatchDuration   time.Duration
+	MaxBatchDuration    time.Duration
+	TotalBatchDuration  time.Duration
+	LastPublishDuration time.Duration
+	LastMarkDuration    time.Duration
+}
+
+// relayTx abstracts one outbox drain transaction so unit tests can verify
+// pipelined batch marking and metrics without Docker.
+type relayTx interface {
+	StampSearchPath(ctx context.Context, searchPath string) error
+	SelectUnpublished(ctx context.Context, limit int) ([]outboxScanRow, error)
+	MarkPublishedBatch(ctx context.Context, ids, streamIDs []string) error
+	Commit() error
+	Rollback() error
+}
+
+type pgRelayTx struct {
+	tx *pgdriver.PgTx
+}
+
+func (t *pgRelayTx) StampSearchPath(ctx context.Context, searchPath string) error {
+	_, err := t.tx.NewRaw(`SELECT set_config('search_path', $1, true)`, searchPath).Exec(ctx)
+	return err
+}
+
+func (t *pgRelayTx) SelectUnpublished(ctx context.Context, limit int) ([]outboxScanRow, error) {
+	var rows []outboxScanRow
+	const sel = `SELECT id, tenant_id, aggregate, agg_id, version, type, at::text AS at,
+			payload_schema_version, payload::text AS payload, traceparent
+		FROM fabriq_outbox
+		WHERE published_at IS NULL AND erased_at IS NULL
+		ORDER BY id
+		LIMIT $1
+		FOR UPDATE SKIP LOCKED`
+	if err := t.tx.NewRaw(sel, limit).Scan(ctx, &rows); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func (t *pgRelayTx) MarkPublishedBatch(ctx context.Context, ids, streamIDs []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	const update = `UPDATE fabriq_outbox AS o
+		SET published_at = now(), stream_id = u.stream_id
+		FROM unnest($1::text[], $2::text[]) AS u(id, stream_id)
+		WHERE o.id = u.id`
+	_, err := t.tx.NewRaw(update, ids, streamIDs).Exec(ctx)
+	return err
+}
+
+func (t *pgRelayTx) Commit() error   { return t.tx.Commit() }
+func (t *pgRelayTx) Rollback() error { return t.tx.Rollback() }
+
 // Relay is the outbox relay: it drains unpublished outbox rows (FOR UPDATE
 // SKIP LOCKED, ULID order) and publishes them through an event.Publisher,
 // woken by LISTEN/NOTIFY with interval polling as the safety net.
@@ -39,10 +116,26 @@ type Relay struct {
 	pollInterval time.Duration
 	onPublish    func(n int)
 	onBatch      func(result string, elapsed time.Duration)
+	onDrain      func(DrainMetrics)
+	coalescer    *NotifyCoalescer
+	beginTx      func(ctx context.Context) (relayTx, error)
 	// sharedSchema is set in schema-per-tenant consolidation mode; when a
 	// tenant schema is on ctx the drain stamps SET LOCAL search_path so the
 	// bare fabriq_outbox resolves to that tenant's schema.
 	sharedSchema string
+
+	batches             atomic.Int64
+	batchErrors         atomic.Int64
+	emptyPolls          atomic.Int64
+	published           atomic.Int64
+	notifyWakeups       atomic.Int64
+	pollWakeups         atomic.Int64
+	lastBatchSize       atomic.Int64
+	lastBatchDuration   atomic.Int64
+	maxBatchDuration    atomic.Int64
+	totalBatchDuration  atomic.Int64
+	lastPublishDuration atomic.Int64
+	lastMarkDuration    atomic.Int64
 }
 
 // RelayOption tunes the relay.
@@ -79,6 +172,16 @@ func WithRelayOnBatch(fn func(result string, elapsed time.Duration)) RelayOption
 	return func(r *Relay) { r.onBatch = fn }
 }
 
+// WithRelayOnDrain installs a detailed per-batch drain metrics callback.
+func WithRelayOnDrain(fn func(DrainMetrics)) RelayOption {
+	return func(r *Relay) { r.onDrain = fn }
+}
+
+// WithRelayCoalescer attaches a NotifyCoalescer to the relay for inspection.
+func WithRelayCoalescer(c *NotifyCoalescer) RelayOption {
+	return func(r *Relay) { r.coalescer = c }
+}
+
 // NewRelay builds a relay on the adapter's pool.
 func NewRelay(a *Adapter, reg *registry.Registry, pub event.Publisher, opts ...RelayOption) *Relay {
 	r := &Relay{
@@ -88,11 +191,42 @@ func NewRelay(a *Adapter, reg *registry.Registry, pub event.Publisher, opts ...R
 		batch:        128,
 		pollInterval: time.Second,
 		sharedSchema: a.SharedSchema(),
+		coalescer:    a.Coalescer(),
 	}
+	r.beginTx = r.pgBeginTx
 	for _, opt := range opts {
 		opt(r)
 	}
 	return r
+}
+
+func (r *Relay) pgBeginTx(ctx context.Context) (relayTx, error) {
+	tx, err := r.pg.BeginTxQuery(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &pgRelayTx{tx: tx}, nil
+}
+
+// Coalescer returns the NotifyCoalescer associated with this relay, if any.
+func (r *Relay) Coalescer() *NotifyCoalescer { return r.coalescer }
+
+// Metrics returns a point-in-time snapshot of the relay's drain metrics.
+func (r *Relay) Metrics() RelaySnapshot {
+	return RelaySnapshot{
+		Batches:             r.batches.Load(),
+		BatchErrors:         r.batchErrors.Load(),
+		EmptyPolls:          r.emptyPolls.Load(),
+		Published:           r.published.Load(),
+		NotifyWakeups:       r.notifyWakeups.Load(),
+		PollWakeups:         r.pollWakeups.Load(),
+		LastBatchSize:       int(r.lastBatchSize.Load()),
+		LastBatchDuration:   time.Duration(r.lastBatchDuration.Load()),
+		MaxBatchDuration:    time.Duration(r.maxBatchDuration.Load()),
+		TotalBatchDuration:  time.Duration(r.totalBatchDuration.Load()),
+		LastPublishDuration: time.Duration(r.lastPublishDuration.Load()),
+		LastMarkDuration:    time.Duration(r.lastMarkDuration.Load()),
+	}
 }
 
 // Run drains until ctx ends.
@@ -106,10 +240,11 @@ func (r *Relay) Run(ctx context.Context) error {
 
 	ticker := time.NewTicker(r.pollInterval)
 	defer ticker.Stop()
+	reason := "drain"
 	for {
 		// Drain until empty: a full batch means more may be waiting.
 		for {
-			n, err := r.drainOnce(ctx)
+			n, err := r.drainOnceWithReason(ctx, reason)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -122,12 +257,17 @@ func (r *Relay) Run(ctx context.Context) error {
 			if n < r.batch {
 				break
 			}
+			reason = "drain"
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-wake:
+			r.notifyWakeups.Add(1)
+			reason = "notify"
 		case <-ticker.C:
+			r.pollWakeups.Add(1)
+			reason = "poll"
 		}
 	}
 }
@@ -167,11 +307,19 @@ type outboxScanRow struct {
 	Traceparent          string `grove:"traceparent"`
 }
 
-// drainOnce publishes one batch inside one transaction. The rows are
-// selected before any span exists, so an empty poll records nothing; a batch
-// that finds rows is published under a root "publish outbox batch" span.
 func (r *Relay) drainOnce(ctx context.Context) (int, error) {
-	tx, err := r.pg.BeginTxQuery(ctx, nil)
+	return r.drainOnceWithReason(ctx, "drain")
+}
+
+// drainOnceWithReason publishes one batch inside one transaction. The rows are
+// selected before any span exists, so an empty poll records nothing; a batch
+// that finds rows is published under a root "publish outbox batch" span and
+// marked published via a single pipelined UPDATE ... FROM unnest(...).
+func (r *Relay) drainOnceWithReason(ctx context.Context, reason string) (int, error) {
+	if r.beginTx == nil {
+		r.beginTx = r.pgBeginTx
+	}
+	tx, err := r.beginTx(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("fabriq: relay begin: %w", err)
 	}
@@ -182,43 +330,71 @@ func (r *Relay) drainOnce(ctx context.Context) (int, error) {
 	// on ctx). Inert in database/single/shards mode.
 	if r.sharedSchema != "" {
 		if schema := pathctx.SchemaOrEmpty(ctx); schema != "" {
-			if _, err := tx.NewRaw(`SELECT set_config('search_path', $1, true)`, schema+", "+r.sharedSchema).Exec(ctx); err != nil {
-				return 0, fmt.Errorf("fabriq: relay stamp search_path: %w", err)
+			if serr := tx.StampSearchPath(ctx, schema+", "+r.sharedSchema); serr != nil {
+				return 0, fmt.Errorf("fabriq: relay stamp search_path: %w", serr)
 			}
 		}
 	}
 
-	var rows []outboxScanRow
-	const sel = `SELECT id, tenant_id, aggregate, agg_id, version, type, at::text AS at,
-			payload_schema_version, payload::text AS payload, traceparent
-		FROM fabriq_outbox
-		WHERE published_at IS NULL AND erased_at IS NULL
-		ORDER BY id
-		LIMIT $1
-		FOR UPDATE SKIP LOCKED`
-	if err := tx.NewRaw(sel, r.batch).Scan(ctx, &rows); err != nil {
+	rows, err := tx.SelectUnpublished(ctx, r.batch)
+	if err != nil {
 		return 0, fmt.Errorf("fabriq: relay select: %w", err)
 	}
 	if len(rows) == 0 {
+		r.emptyPolls.Add(1)
 		return 0, nil
 	}
 
 	bctx, span := startBatchSpan(ctx, rows)
 	start := time.Now()
-	class, perr := r.publishBatch(bctx, tx, rows)
+	pubRes, perr := r.publishBatch(bctx, tx, rows)
+	elapsed := time.Since(start)
 	result := telemetry.ResultOK
 	if perr != nil {
 		result = telemetry.ResultError
-		telemetry.Fail(span, class, perr)
+		telemetry.Fail(span, pubRes.failClass, perr)
 	}
 	span.End()
+
+	r.recordDrain(DrainMetrics{
+		BatchSize:       len(rows),
+		Published:       pubRes.published,
+		Err:             perr,
+		TotalDuration:   elapsed,
+		PublishDuration: pubRes.publishDuration,
+		MarkDuration:    pubRes.markDuration,
+		WakeReason:      reason,
+	})
 	if r.onBatch != nil {
-		r.onBatch(result, time.Since(start))
+		r.onBatch(result, elapsed)
 	}
 	if perr != nil {
-		return 0, perr
+		return pubRes.published, perr
 	}
-	return len(rows), nil
+	return pubRes.published, nil
+}
+
+func (r *Relay) recordDrain(m DrainMetrics) {
+	r.batches.Add(1)
+	if m.Err != nil {
+		r.batchErrors.Add(1)
+	}
+	r.published.Add(int64(m.Published))
+	r.lastBatchSize.Store(int64(m.BatchSize))
+	ns := int64(m.TotalDuration)
+	r.lastBatchDuration.Store(ns)
+	r.totalBatchDuration.Add(ns)
+	for {
+		cur := r.maxBatchDuration.Load()
+		if ns <= cur || r.maxBatchDuration.CompareAndSwap(cur, ns) {
+			break
+		}
+	}
+	r.lastPublishDuration.Store(int64(m.PublishDuration))
+	r.lastMarkDuration.Store(int64(m.MarkDuration))
+	if r.onDrain != nil {
+		r.onDrain(m)
+	}
 }
 
 // startBatchSpan starts the root Producer span for one outbox batch, linked
@@ -244,33 +420,66 @@ func startBatchSpan(ctx context.Context, rows []outboxScanRow) (context.Context,
 	)
 }
 
-// publishBatch publishes and marks every row, then commits. On failure it
-// returns a short class for the span status alongside the error.
-func (r *Relay) publishBatch(ctx context.Context, tx *pgdriver.PgTx, rows []outboxScanRow) (string, error) {
+type publishResult struct {
+	published       int
+	publishDuration time.Duration
+	markDuration    time.Duration
+	failClass       string
+}
+
+// publishBatch publishes every row and marks the published set in a single
+// batched UPDATE. On a mid-batch failure, the already-published prefix is
+// marked and committed so the next drain retries only the unpublished tail.
+func (r *Relay) publishBatch(ctx context.Context, tx relayTx, rows []outboxScanRow) (publishResult, error) {
+	ids := make([]string, 0, len(rows))
+	streamIDs := make([]string, 0, len(rows))
+
+	pubStart := time.Now()
+	var res publishResult
+	var failErr error
 	for _, row := range rows {
 		env, err := row.envelope()
 		if err != nil {
-			return "invalid outbox row", err
+			res.failClass = "invalid outbox row"
+			failErr = err
+			break
 		}
 		channels, err := subscribe.ChannelsForEnvelope(r.reg, env)
 		if err != nil {
-			return "invalid outbox row", err
+			res.failClass = "invalid outbox row"
+			failErr = err
+			break
 		}
 		streamID, err := r.pub.Publish(ctx, env, channels)
 		if err != nil {
-			return "publish failed", fmt.Errorf("fabriq: relay publish %s: %w", env.ID, err)
+			res.failClass = "publish failed"
+			failErr = fmt.Errorf("fabriq: relay publish %s: %w", env.ID, err)
+			break
 		}
-		if _, err := tx.NewRaw(
-			`UPDATE fabriq_outbox SET published_at = now(), stream_id = $2 WHERE id = $1`,
-			row.ID, streamID,
-		).Exec(ctx); err != nil {
-			return "mark published failed", fmt.Errorf("fabriq: relay mark published %s: %w", row.ID, err)
+		ids = append(ids, row.ID)
+		streamIDs = append(streamIDs, streamID)
+	}
+	res.publishDuration = time.Since(pubStart)
+
+	if len(ids) > 0 {
+		markStart := time.Now()
+		if err := tx.MarkPublishedBatch(ctx, ids, streamIDs); err != nil {
+			res.markDuration = time.Since(markStart)
+			res.failClass = "mark published failed"
+			return res, fmt.Errorf("fabriq: relay mark batch: %w", err)
 		}
+		if err := tx.Commit(); err != nil {
+			res.markDuration = time.Since(markStart)
+			res.failClass = "commit failed"
+			return res, fmt.Errorf("fabriq: relay commit: %w", err)
+		}
+		res.markDuration = time.Since(markStart)
 	}
-	if err := tx.Commit(); err != nil {
-		return "commit failed", fmt.Errorf("fabriq: relay commit: %w", err)
+	res.published = len(ids)
+	if failErr != nil {
+		return res, failErr
 	}
-	return "", nil
+	return res, nil
 }
 
 // Backlog reports the unpublished outbox depth (metrics).
