@@ -362,6 +362,42 @@ class FabriqClientTests(unittest.TestCase):
             },
         )
 
+    def test_recall_explain_serialization_and_parsing(self) -> None:
+        req = RecallRequest(query="pump", entities=["widget"], explain=True)
+        self.assertEqual(req.to_dict(), {"query": "pump", "entities": ["widget"], "explain": True})
+
+        opener = _RecordingOpener(
+            [
+                _FakeHTTPResponse(
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "entity": "widget",
+                                    "id": "w1",
+                                    "row": {"name": "Pump"},
+                                    "score": 0.032,
+                                    "source": ["search"],
+                                    "tokens": 10,
+                                    "explain": {"totalScore": 0.032, "channels": []},
+                                }
+                            ],
+                            "omitted": 0,
+                            "tokens": 10,
+                            "warnings": [],
+                            "explanation": {"rrfK": 60, "channels": []},
+                        }
+                    ).encode()
+                )
+            ]
+        )
+        client = FabriqClient("http://fabriq.local", tenant_id="tenant-a", opener=opener)
+        pack = client.recall(req)
+        sent = json.loads((opener.requests[0][3] or b"{}").decode())
+        self.assertTrue(sent.get("explain"))
+        self.assertEqual(pack.explanation, {"rrfK": 60, "channels": []})
+        self.assertEqual(pack.items[0].explain, {"totalScore": 0.032, "channels": []})
+
 
 if __name__ == "__main__":
     unittest.main()

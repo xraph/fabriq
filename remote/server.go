@@ -935,6 +935,19 @@ func (h *Handler) commandFromProto(pc *fabriqpb.Command) (command.Command, error
 		AggID:           pc.AggId,
 		ExpectedVersion: pc.ExpectedVersion,
 	}
+	if op == command.OpPatch {
+		if _, ok := h.reg.Get(pc.Entity); !ok {
+			return command.Command{}, fmt.Errorf("remote: unknown entity %q", pc.Entity)
+		}
+		if len(pc.Payload) > 0 {
+			var patch map[string]any
+			if pErr := json.Unmarshal(pc.Payload, &patch); pErr != nil {
+				return command.Command{}, fmt.Errorf("remote: decode patch for %q: %w", pc.Entity, pErr)
+			}
+			cmd.Patch = patch
+		}
+		return cmd, nil
+	}
 	if len(pc.Payload) > 0 {
 		payload, pErr := h.decodePayload(pc.Entity, pc.Payload)
 		if pErr != nil {

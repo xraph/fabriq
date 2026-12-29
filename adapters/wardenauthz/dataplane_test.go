@@ -428,3 +428,135 @@ func TestDataPlane_InstanceScopedABACPolicies(t *testing.T) {
 		t.Fatalf("bob ids = %v, want [a3] (granted by asset:a3 policy)", bobIDs)
 	}
 }
+
+func TestDataPlane_AdversarialPatchScopeAndCrossRowWriteDenied(t *testing.T) {
+	eng, ms, reg, _, fab, ctx := newDPTestSetup(t)
+	mustGrantRole(t, ctx, ms, "operator", "carol",
+		permission.Permission{Name: "asset:read", Resource: "asset", Action: "read"},
+		permission.Permission{Name: "asset:create", Resource: "asset", Action: "create"},
+		permission.Permission{Name: "asset:update", Resource: "asset", Action: "update"},
+		permission.Permission{Name: "asset:delete", Resource: "asset", Action: "delete"},
+		permission.Permission{Name: "asset:upsert", Resource: "asset", Action: "upsert"},
+	)
+
+	sctx := tenant.MustWithScope(ctx, "proj-1")
+	sctx2 := tenant.MustWithScope(ctx, "proj-2")
+	_, err := fab.ExecBatch(sctx, []command.Command{
+		{Entity: "asset", Op: command.OpCreate, AggID: "a1", Payload: &dpAsset{ScopeID: "proj-1", SiteID: "s1", Classification: "public", Name: "In"}},
+		{Entity: "asset", Op: command.OpCreate, AggID: "a2", Payload: &dpAsset{ScopeID: "proj-1", SiteID: "s2", Classification: "public", Name: "ForeignSite"}},
+		{Entity: "asset", Op: command.OpCreate, AggID: "a_sec", Payload: &dpAsset{ScopeID: "proj-1", SiteID: "s1", Classification: "secret", Name: "Secret"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fab.Exec(sctx2, command.Command{Entity: "asset", Op: command.OpCreate, AggID: "a_proj2", Payload: &dpAsset{ScopeID: "proj-2", SiteID: "s1", Classification: "public", Name: "ForeignScope"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	dp := wardenauthz.NewDataPlane(eng,
+		wardenauthz.WithRegistry(reg),
+		wardenauthz.WithAttributeFilter("site_id", "site_id"),
+		wardenauthz.WithRelational(fab.Relational()),
+		subjectCtx("carol", map[string]any{"site_id": []string{"s1"}}),
+	)
+	wrapped := policy.Wrap(fab, reg, dp)
+
+	// Allowed: OpPatch on a1 changing only non-constrained field maps to "update" action.
+	if _, err = wrapped.Exec(sctx, command.Command{
+		Entity: "asset",
+		Op:     command.OpPatch,
+		AggID:  "a1",
+		Patch:  map[string]any{"name": "Renamed"},
+	}); err != nil {
+		t.Fatalf("allowed OpPatch on a1 failed: %v", err)
+	}
+
+	deniedCases := []struct {
+		name string
+		cmd  command.Command
+	}{
+		{
+			name: "patch moves a1 to foreign site s2",
+			cmd:  command.Command{Entity: "asset", Op: command.OpPatch, AggID: "a1", Patch: map[string]any{"site_id": "s2"}},
+		},
+		{
+			name: "patch nulls constrained site_id",
+			cmd:  command.Command{Entity: "asset", Op: command.OpPatch, AggID: "a1", Patch: map[string]any{"site_id": nil}},
+		},
+		{
+			name: "patch moves a1 to foreign scope proj-2",
+			cmd:  command.Command{Entity: "asset", Op: command.OpPatch, AggID: "a1", Patch: map[string]any{"scope_id": "proj-2"}},
+		},
+		{
+			name: "create directly in foreign scope proj-2",
+			cmd:  command.Command{Entity: "asset", Op: command.OpCreate, AggID: "a_evil", Payload: &dpAsset{ScopeID: "proj-2", SiteID: "s1", Name: "CrossScopeCreate"}},
+		},
+		{
+			name: "create with nil payload when attr filter set",
+			cmd:  command.Command{Entity: "asset", Op: command.OpCreate, AggID: "a_nil", Payload: nil},
+		},
+		{
+			name: "delete foreign site a2",
+			cmd:  command.Command{Entity: "asset", Op: command.OpDelete, AggID: "a2"},
+		},
+		{
+			name: "update foreign site a2",
+			cmd:  command.Command{Entity: "asset", Op: command.OpUpdate, AggID: "a2", Payload: &dpAsset{ScopeID: "proj-1", SiteID: "s1", Name: "Hijack"}},
+		},
+		{
+			name: "patch foreign site a2",
+			cmd:  command.Command{Entity: "asset", Op: command.OpPatch, AggID: "a2", Patch: map[string]any{"site_id": "s1"}},
+		},
+		{
+			name: "delete foreign scope a_proj2",
+			cmd:  command.Command{Entity: "asset", Op: command.OpDelete, AggID: "a_proj2"},
+		},
+		{
+			name: "update foreign scope a_proj2",
+			cmd:  command.Command{Entity: "asset", Op: command.OpUpdate, AggID: "a_proj2", Payload: &dpAsset{ScopeID: "proj-1", SiteID: "s1", Name: "Hijack"}},
+		},
+		{
+			name: "patch foreign scope a_proj2",
+			cmd:  command.Command{Entity: "asset", Op: command.OpPatch, AggID: "a_proj2", Patch: map[string]any{"scope_id": "proj-1"}},
+		},
+	}
+	for _, tc := range deniedCases {
+		if _, werr := wrapped.Exec(sctx, tc.cmd); fabriqerr.CodeOf(werr) != fabriqerr.CodePermissionDenied {
+			t.Errorf("%s: got err=%v (code=%q), want permission_denied", tc.name, werr, fabriqerr.CodeOf(werr))
+		}
+	}
+
+	// Verify foreign-scope row a_proj2 remains completely intact under proj-2.
+	var intactProj2 dpAsset
+	if gerr := fab.Relational().Get(sctx2, "asset", "a_proj2", &intactProj2); gerr != nil {
+		t.Fatalf("a_proj2 in proj-2 was deleted or corrupted: %v", gerr)
+	}
+	if intactProj2.ScopeID != "proj-2" || intactProj2.Name != "ForeignScope" || intactProj2.Version != 1 {
+		t.Fatalf("a_proj2 in proj-2 was modified: %+v", intactProj2)
+	}
+
+	// ABAC deny on action "update" for classification=="secret" must block OpPatch
+	// even when "classification" is omitted from the patch map.
+	if err = ms.CreatePolicy(ctx, &wpolicy.Policy{
+		ID:        id.NewPolicyID(),
+		TenantID:  "t1",
+		Name:      "deny-update-secret",
+		Effect:    wpolicy.EffectDeny,
+		IsActive:  true,
+		Actions:   []string{"update"},
+		Resources: []string{"asset:*"},
+		Conditions: []wpolicy.Condition{
+			{ID: id.NewConditionID(), Field: "resource.classification", Operator: wpolicy.OpEquals, Value: "secret"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if werr := dp.AuthorizeWrite(sctx, command.Command{
+		Entity: "asset",
+		Op:     command.OpPatch,
+		AggID:  "a_sec",
+		Patch:  map[string]any{"name": "Bypass"},
+	}); fabriqerr.CodeOf(werr) != fabriqerr.CodePermissionDenied {
+		t.Fatalf("OpPatch omitting secret classification: got err=%v (code=%q), want permission_denied", werr, fabriqerr.CodeOf(werr))
+	}
+}

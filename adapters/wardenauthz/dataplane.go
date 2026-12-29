@@ -2,6 +2,7 @@ package wardenauthz
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -49,6 +50,7 @@ type attrFilter struct {
 type DataPlane struct {
 	eng          dataPlaneEngine
 	reg          *registry.Registry
+	rel          query.RelationalQuerier
 	subject      SubjectFunc
 	appID        string
 	adminRoles   map[string]bool
@@ -77,6 +79,12 @@ func WithDataPlaneSubjectFunc(f SubjectFunc) DataPlaneOption {
 // columns, detect optional scope_id columns, and extract write payload attrs.
 func WithRegistry(reg *registry.Registry) DataPlaneOption {
 	return func(d *DataPlane) { d.reg = reg }
+}
+
+// WithRelational supplies the relational port used on OpPatch and OpDelete to
+// load existing row attributes before evaluating Warden ABAC write policies.
+func WithRelational(rel query.RelationalQuerier) DataPlaneOption {
+	return func(d *DataPlane) { d.rel = rel }
 }
 
 // WithAppID sets the Warden appID used when bridging tenant.FromContext into a
@@ -189,7 +197,7 @@ func defaultWriteAction(op command.Op) string {
 	switch op {
 	case command.OpCreate:
 		return "create"
-	case command.OpUpdate:
+	case command.OpUpdate, command.OpPatch:
 		return "update"
 	case command.OpDelete:
 		return "delete"
@@ -316,9 +324,35 @@ func (d *DataPlane) AuthorizeWrite(ctx context.Context, cmd command.Command) err
 	}
 
 	action := d.writeAction(cmd.Op)
-	attrs := d.payloadAttrs(ctx, cmd.Entity, cmd.Payload)
-	if cmd.Op != command.OpDelete && cmd.Payload != nil && !d.payloadMatchesAttrFilters(subj, attrs) {
-		return fabriqerr.New(fabriqerr.CodePermissionDenied, "write payload violates attribute scope", fabriqerr.WithEntity(cmd.Entity, cmd.AggID), fabriqerr.WithOp(action))
+	attrs, aerr := d.writeAttrs(ctx, cmd)
+	if aerr != nil {
+		return aerr
+	}
+	if d.scopeColumn != "" && d.entityHasColumn(cmd.Entity, d.scopeColumn) {
+		if sc, ok := tenant.ScopeFromContext(ctx); ok {
+			if cmd.Op == command.OpPatch {
+				if rawCur, patched := d.patchColumnValue(cmd.Patch, d.scopeColumn); patched && rawCur != nil && rawCur != "" && fmt.Sprint(rawCur) != sc {
+					return fabriqerr.New(fabriqerr.CodePermissionDenied, "write patch violates tenant scope", fabriqerr.WithEntity(cmd.Entity, cmd.AggID), fabriqerr.WithOp(action))
+				}
+			} else if cmd.Op != command.OpDelete {
+				if cur, exists := attrs[d.scopeColumn]; exists && cur != nil && cur != "" && fmt.Sprint(cur) != sc {
+					return fabriqerr.New(fabriqerr.CodePermissionDenied, "write payload violates tenant scope", fabriqerr.WithEntity(cmd.Entity, cmd.AggID), fabriqerr.WithOp(action))
+				}
+			}
+		}
+	}
+	if len(d.attrFilters) > 0 {
+		switch cmd.Op {
+		case command.OpDelete:
+		case command.OpPatch:
+			if !d.patchMatchesAttrFilters(subj, cmd.Patch) {
+				return fabriqerr.New(fabriqerr.CodePermissionDenied, "write patch violates attribute scope", fabriqerr.WithEntity(cmd.Entity, cmd.AggID), fabriqerr.WithOp(action))
+			}
+		default:
+			if cmd.Payload == nil || !d.payloadMatchesAttrFilters(subj, attrs) {
+				return fabriqerr.New(fabriqerr.CodePermissionDenied, "write payload violates attribute scope", fabriqerr.WithEntity(cmd.Entity, cmd.AggID), fabriqerr.WithOp(action))
+			}
+		}
 	}
 
 	res, err := d.eng.Check(wCtx, &warden.CheckRequest{
@@ -555,37 +589,133 @@ func (d *DataPlane) subjectAndScopeFilters(ctx context.Context, entity string, s
 	return out, true
 }
 
-func (d *DataPlane) payloadMatchesAttrFilters(subj warden.Subject, attrs map[string]any) bool {
-	if len(d.attrFilters) == 0 {
-		return true
+func valueMatchesAttr(want, actual any) bool {
+	if actual == nil {
+		return false
 	}
+	if items, isList := sliceValues(want); isList {
+		for _, item := range items {
+			if fmt.Sprint(item) == fmt.Sprint(actual) {
+				return true
+			}
+		}
+		return false
+	}
+	return fmt.Sprint(want) == fmt.Sprint(actual)
+}
+
+func (d *DataPlane) payloadMatchesAttrFilters(subj warden.Subject, attrs map[string]any) bool {
 	for _, af := range d.attrFilters {
 		want, ok := subj.Attributes[af.subjectAttr]
 		if !ok || want == nil {
 			return false
 		}
 		actual, ok := attrs[af.column]
-		if !ok || actual == nil {
-			return false
-		}
-		if items, isList := sliceValues(want); isList {
-			matched := false
-			for _, item := range items {
-				if fmt.Sprint(item) == fmt.Sprint(actual) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
-			continue
-		}
-		if fmt.Sprint(want) != fmt.Sprint(actual) {
+		if !ok || !valueMatchesAttr(want, actual) {
 			return false
 		}
 	}
 	return true
+}
+
+func (d *DataPlane) patchColumnValue(patch map[string]any, col string) (any, bool) {
+	if len(patch) == 0 {
+		return nil, false
+	}
+	if v, ok := patch[col]; ok {
+		return v, true
+	}
+	for k, mapped := range d.columnMap {
+		if mapped == col {
+			if v, ok := patch[k]; ok {
+				return v, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (d *DataPlane) patchMatchesAttrFilters(subj warden.Subject, patch map[string]any) bool {
+	for _, af := range d.attrFilters {
+		want, ok := subj.Attributes[af.subjectAttr]
+		if !ok || want == nil {
+			return false
+		}
+		if items, isList := sliceValues(want); isList && len(items) == 0 {
+			return false
+		}
+		if actual, patched := d.patchColumnValue(patch, af.column); patched && !valueMatchesAttr(want, actual) {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *DataPlane) loadExistingAttrs(ctx context.Context, entity, aggID string) (map[string]any, error) {
+	if d.rel == nil || d.reg == nil || aggID == "" {
+		return nil, nil
+	}
+	ent, ok := d.reg.Get(entity)
+	if !ok {
+		return nil, nil
+	}
+	lookupCtx := tenant.WithoutScope(ctx)
+	if ent.Binding.IsDynamic() {
+		var rows []map[string]any
+		if gerr := d.rel.GetMany(lookupCtx, entity, []string{aggID}, &rows); gerr != nil {
+			return nil, gerr
+		}
+		if len(rows) == 0 {
+			return nil, nil
+		}
+		cp := make(map[string]any, len(rows[0]))
+		for k, v := range rows[0] {
+			cp[k] = v
+		}
+		return cp, nil
+	}
+	model := ent.Binding.NewModel()
+	gerr := d.rel.Get(lookupCtx, entity, aggID, model)
+	if errors.Is(gerr, fabriqerr.ErrNotFound) {
+		return nil, nil
+	}
+	if gerr != nil {
+		return nil, gerr
+	}
+	return ent.Binding.ValuesByColumn(model)
+}
+
+func (d *DataPlane) writeAttrs(ctx context.Context, cmd command.Command) (map[string]any, error) {
+	if cmd.Op == command.OpPatch || cmd.Op == command.OpDelete {
+		attrs, err := d.loadExistingAttrs(ctx, cmd.Entity, cmd.AggID)
+		if err != nil {
+			return nil, err
+		}
+		if cmd.Op == command.OpPatch && len(cmd.Patch) > 0 {
+			if attrs == nil {
+				attrs = make(map[string]any, len(cmd.Patch))
+			}
+			for k, v := range cmd.Patch {
+				col := k
+				if mapped, found := d.columnMap[k]; found {
+					col = mapped
+				}
+				attrs[col] = v
+			}
+		}
+		if d.scopeColumn != "" && d.entityHasColumn(cmd.Entity, d.scopeColumn) {
+			if sc, ok := tenant.ScopeFromContext(ctx); ok {
+				if attrs == nil {
+					attrs = map[string]any{}
+				}
+				if cur, exists := attrs[d.scopeColumn]; !exists || cur == nil || cur == "" {
+					attrs[d.scopeColumn] = sc
+				}
+			}
+		}
+		return attrs, nil
+	}
+	return d.payloadAttrs(ctx, cmd.Entity, cmd.Payload), nil
 }
 
 func (d *DataPlane) payloadAttrs(ctx context.Context, entity string, payload any) map[string]any {

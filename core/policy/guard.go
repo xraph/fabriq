@@ -3,6 +3,7 @@ package policy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"github.com/xraph/fabriq/core/projection"
 	"github.com/xraph/fabriq/core/query"
 	"github.com/xraph/fabriq/core/registry"
+	"github.com/xraph/fabriq/core/tenant"
 )
 
 const (
@@ -82,7 +84,7 @@ type guardedFabric struct {
 }
 
 func (f *guardedFabric) Exec(ctx context.Context, cmd command.Command) (command.Result, error) {
-	if err := f.pol.AuthorizeWrite(ctx, cmd); err != nil {
+	if err := f.authorizeWriteCmd(ctx, cmd); err != nil {
 		return command.Result{}, err
 	}
 	return f.base.Exec(ctx, cmd)
@@ -90,11 +92,73 @@ func (f *guardedFabric) Exec(ctx context.Context, cmd command.Command) (command.
 
 func (f *guardedFabric) ExecBatch(ctx context.Context, cmds []command.Command) ([]command.Result, error) {
 	for _, cmd := range cmds {
-		if err := f.pol.AuthorizeWrite(ctx, cmd); err != nil {
+		if err := f.authorizeWriteCmd(ctx, cmd); err != nil {
 			return nil, err
 		}
 	}
 	return f.base.ExecBatch(ctx, cmds)
+}
+
+func (f *guardedFabric) authorizeWriteCmd(ctx context.Context, cmd command.Command) error {
+	if err := f.pol.AuthorizeWrite(ctx, cmd); err != nil {
+		return err
+	}
+	switch cmd.Op {
+	case command.OpUpdate, command.OpPatch, command.OpDelete, command.OpUpsert:
+	default:
+		return nil
+	}
+	if cmd.AggID == "" || cmd.Entity == "" || cmd.Entity == EntityWildcard || f.base.Relational() == nil || f.reg == nil {
+		return nil
+	}
+	exists, rerr := rowExists(tenant.WithoutScope(ctx), f.base.Relational(), f.reg, cmd.Entity, cmd.AggID)
+	if rerr != nil {
+		return rerr
+	}
+	if !exists {
+		return nil
+	}
+	dec, derr := f.pol.AuthorizeRead(ctx, cmd.Entity)
+	if derr != nil {
+		return derr
+	}
+	if dec.IsDeny() {
+		return permissionDenied(cmd.Entity, cmd.AggID, "write target outside authorized row visibility")
+	}
+	if dec.AllowAll {
+		return nil
+	}
+	allowed, ferr := filterAuthorizedIDs(ctx, f.base.Relational(), f.reg, cmd.Entity, []string{cmd.AggID}, dec)
+	if ferr != nil {
+		return ferr
+	}
+	if !allowed[cmd.AggID] {
+		return permissionDenied(cmd.Entity, cmd.AggID, "write target outside authorized row visibility")
+	}
+	return nil
+}
+
+func rowExists(ctx context.Context, rel query.RelationalQuerier, reg *registry.Registry, entity, id string) (bool, error) {
+	ent, ok := reg.Get(entity)
+	if !ok {
+		return false, nil
+	}
+	if ent.Binding.IsDynamic() {
+		var rows []map[string]any
+		if gerr := rel.GetMany(ctx, entity, []string{id}, &rows); gerr != nil {
+			return false, gerr
+		}
+		return len(rows) > 0, nil
+	}
+	model := ent.Binding.NewModel()
+	gerr := rel.Get(ctx, entity, id, model)
+	if errors.Is(gerr, fabriqerr.ErrNotFound) {
+		return false, nil
+	}
+	if gerr != nil {
+		return false, gerr
+	}
+	return true, nil
 }
 
 func (f *guardedFabric) Relational() query.RelationalQuerier { return f.rel }

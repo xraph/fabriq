@@ -583,3 +583,65 @@ func TestHTTPGateway_PatchIdempotencyAndNativeBookmark(t *testing.T) {
 		t.Fatalf("patched row = %+v, want name=Beta colour=blue", gotResp.Row)
 	}
 }
+
+func TestHTTPAPI_RecallExplainForwarded(t *testing.T) {
+	world, fab := newTestWorld(t)
+	stub := &stubRecaller{
+		pack: agent.ContextPack{
+			Items: []agent.ContextItem{
+				{
+					Entity: "widget",
+					ID:     "w1",
+					Row:    json.RawMessage(`{"name":"Pump"}`),
+					Score:  0.032,
+					Source: []string{"search"},
+					Tokens: 10,
+					Explain: &agent.ItemExplanation{
+						TotalScore: 0.032,
+						Channels:   []agent.ChannelScore{{Channel: "search", Rank: 1, Weight: 1, Contribution: 0.032}},
+					},
+				},
+			},
+			Tokens: 10,
+			Explanation: &agent.RecallExplanation{
+				RRFK: 60,
+				Channels: []agent.ChannelLatency{
+					{Channel: "search", DurationMS: 2, DurationNS: 2_000_000, Candidates: 1},
+				},
+				Altitude: agent.AltitudeDecision{Requested: "auto", Resolved: "entity", Budget: 500},
+				Budget:   agent.BudgetSummary{Budget: 500, UsedTokens: 10, KeptItems: 1},
+			},
+		},
+	}
+	h, err := NewHTTPHandler(HTTPConfig{
+		Fabric:   fab,
+		Registry: world.Registry,
+		Recaller: stub,
+		AuthFunc: headerAuth,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	rec := doJSONPost(t, h, "/api/v1/recall", map[string]any{
+		"query":    "pump",
+		"entities": []string{"widget"},
+		"explain":  true,
+	}, map[string]string{"X-Tenant-ID": testTenant})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("recall explain status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if !stub.lastReq.Explain {
+		t.Fatalf("Recaller did not receive Explain=true: %+v", stub.lastReq)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body["explanation"] == nil {
+		t.Fatalf("missing explanation in response body: %s", rec.Body.String())
+	}
+	items, _ := body["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["explain"] == nil {
+		t.Fatalf("missing item explain in response body: %s", rec.Body.String())
+	}
+}

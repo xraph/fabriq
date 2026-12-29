@@ -416,6 +416,9 @@ func (c Config) Validate() error {
 	if c.Dynamic.Persist && c.Catalog.Enabled() {
 		return fmt.Errorf("fabriq: dynamic.persist is static-mode only")
 	}
+	if c.Postgres.NativeFallback && (c.Catalog.Enabled() || len(c.Shards) > 1) {
+		return fmt.Errorf("fabriq: config: postgres.nativeFallback is only supported for single-database deployments (not catalog mode or multi-shard)")
+	}
 	if c.Catalog.Enabled() {
 		if len(c.Shards) > 0 || len(c.ShardPins) > 0 {
 			return fmt.Errorf("fabriq: config: catalog mode is mutually exclusive with shards/shardPins (one routing authority)")

@@ -207,9 +207,9 @@ func cloneIdempotencyMap(all map[string]map[string]command.IdempotencyRecord, te
 	return out
 }
 
-func (t *fakeTx) CurrentRow(_ context.Context, ent *registry.Entity, aggID string) (map[string]any, error) {
+func (t *fakeTx) CurrentRow(ctx context.Context, ent *registry.Entity, aggID string) (map[string]any, error) {
 	row, ok := t.stage[t.tenantID][ent.Spec.Name][aggID]
-	if !ok {
+	if !ok || !scopeVisible(ctx, row.scope) {
 		return nil, nil
 	}
 	out := make(map[string]any, len(row.vals))
@@ -232,8 +232,12 @@ func (t *fakeTx) RecordIdempotency(_ context.Context, rec command.IdempotencyRec
 	return nil
 }
 
-func (t *fakeTx) CurrentVersion(_ context.Context, ent *registry.Entity, aggID string) (int64, error) {
-	return t.stage[t.tenantID][ent.Spec.Name][aggID].version, nil
+func (t *fakeTx) CurrentVersion(ctx context.Context, ent *registry.Entity, aggID string) (int64, error) {
+	row, ok := t.stage[t.tenantID][ent.Spec.Name][aggID]
+	if !ok || !scopeVisible(ctx, row.scope) {
+		return 0, nil
+	}
+	return row.version, nil
 }
 
 func (t *fakeTx) ApplyChange(ctx context.Context, ent *registry.Entity, op command.Op, aggID string, version int64, vals map[string]any) error {
@@ -247,11 +251,31 @@ func (t *fakeTx) ApplyChange(ctx context.Context, ent *registry.Entity, op comma
 		rows = map[string]memRow{}
 		entities[ent.Spec.Name] = rows
 	}
-	if op == command.OpDelete {
-		delete(rows, aggID)
+	switch op {
+	case command.OpDelete:
+		if existing, exists := rows[aggID]; exists && scopeVisible(ctx, existing.scope) {
+			delete(rows, aggID)
+		}
 		return nil
+	case command.OpCreate:
+		if existing, exists := rows[aggID]; exists {
+			return &fabriqerr.VersionConflictError{
+				Aggregate: ent.Spec.Name,
+				AggID:     aggID,
+				Expected:  0,
+				Actual:    existing.version,
+			}
+		}
+	case command.OpUpdate:
+		if existing, exists := rows[aggID]; !exists || !scopeVisible(ctx, existing.scope) {
+			return &fabriqerr.NotFoundError{Entity: ent.Spec.Name, ID: aggID}
+		}
 	}
-	rows[aggID] = memRow{vals: vals, version: version, scope: tenant.ScopeOrEmpty(ctx)}
+	rowScope := ""
+	if ent.Binding.HasColumn(registry.ColumnScope) {
+		rowScope = tenant.ScopeOrEmpty(ctx)
+	}
+	rows[aggID] = memRow{vals: vals, version: version, scope: rowScope}
 	return nil
 }
 

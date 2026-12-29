@@ -539,6 +539,56 @@ func TestLoopback_UnwiredPlanesError(t *testing.T) {
 	}
 }
 
+func TestLoopback_ExecPatchBookmarkAndErrors(t *testing.T) {
+	fake := &fakeFabric{result: command.Result{AggID: "asset-1", Version: 2, EventID: "01EVT2"}}
+	client := wire(t, fake)
+	ctx := tenant.MustWithTenant(context.Background(), "acme")
+
+	res, err := client.Exec(ctx, command.Command{
+		Entity: "asset",
+		Op:     command.OpPatch,
+		AggID:  "asset-1",
+		Patch:  map[string]any{"name": "Patched Pump"},
+	})
+	if err != nil {
+		t.Fatalf("Exec(OpPatch): %v", err)
+	}
+	if fake.gotCmd.Op != command.OpPatch {
+		t.Errorf("server op = %v, want OpPatch", fake.gotCmd.Op)
+	}
+	if fake.gotCmd.Payload != nil {
+		t.Errorf("server payload = %#v, want nil for OpPatch", fake.gotCmd.Payload)
+	}
+	if fake.gotCmd.Patch["name"] != "Patched Pump" {
+		t.Errorf("server patch = %#v, want name=Patched Pump", fake.gotCmd.Patch)
+	}
+	if res.Bookmark == "" {
+		t.Fatal("expected non-empty Result.Bookmark on remote Exec reply")
+	}
+	bm, derr := command.DecodeBookmark(res.Bookmark)
+	if derr != nil {
+		t.Fatalf("DecodeBookmark(%q): %v", res.Bookmark, derr)
+	}
+	if bm.TenantID != "acme" || bm.Version != 2 || bm.EventID != "01EVT2" {
+		t.Fatalf("decoded bookmark = %+v, want {TenantID:acme EventID:01EVT2 Version:2}", bm)
+	}
+
+	fake.err = fmt.Errorf("idempotency mismatch: %w", fabriqerr.ErrConflict)
+	if _, err = client.Exec(ctx, command.Command{Entity: "asset", Op: command.OpPatch, AggID: "asset-1", Patch: map[string]any{"name": "X"}}); !errors.Is(err, fabriqerr.ErrConflict) {
+		t.Errorf("ErrConflict round-trip got %v, want errors.Is ErrConflict", err)
+	}
+
+	fake.err = fabriqerr.New(fabriqerr.CodePermissionDenied, "blocked by policy")
+	if _, err = client.Exec(ctx, command.Command{Entity: "asset", Op: command.OpPatch, AggID: "asset-1", Patch: map[string]any{"name": "X"}}); fabriqerr.CodeOf(err) != fabriqerr.CodePermissionDenied {
+		t.Errorf("CodePermissionDenied round-trip got %v (code=%q)", err, fabriqerr.CodeOf(err))
+	}
+
+	fake.err = fabriqerr.New(fabriqerr.CodeInvalidInput, "bad patch")
+	if _, err = client.Exec(ctx, command.Command{Entity: "asset", Op: command.OpPatch, AggID: "asset-1", Patch: map[string]any{"name": "X"}}); fabriqerr.CodeOf(err) != fabriqerr.CodeInvalidInput {
+		t.Errorf("CodeInvalidInput round-trip got %v (code=%q)", err, fabriqerr.CodeOf(err))
+	}
+}
+
 // TestLoopback_SubscribeStreamsDeltas proves the server-streaming seam: deltas
 // pushed on the facade's channel arrive in order on the client's channel, and
 // the client channel closes when the server stream ends.

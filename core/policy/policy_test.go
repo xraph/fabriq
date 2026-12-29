@@ -659,3 +659,96 @@ func TestWrap_PreservesAndConstrainsLiveQuery(t *testing.T) {
 		t.Fatalf("expected non-mutating policy filter injection: orig=%d forwarded=%d", len(orig.Where), len(lf.lastQuery.Where))
 	}
 }
+
+func TestAdversarialCrossRowWriteIDORDenied(t *testing.T) {
+	reg, w, fab, ctx := newTestEnv(t)
+	seedWorld(t, ctx, w, fab)
+
+	pol := stubPolicy{
+		read: func(_ context.Context, entity string) (policy.Decision, error) {
+			if entity == "asset" || entity == "note" {
+				return policy.Decision{Filter: query.Where{query.Eq("site_id", "s1")}}, nil
+			}
+			return policy.Decision{DenyAll: true}, nil
+		},
+		write: func(_ context.Context, cmd command.Command) error {
+			// Simulate a payload-only write policy that permits site_id="s1" and deletes.
+			if cmd.Op == command.OpDelete {
+				return nil
+			}
+			if cmd.Op == command.OpPatch {
+				if sid, ok := cmd.Patch["site_id"]; ok && sid != "s1" {
+					return fabriqerr.New(fabriqerr.CodePermissionDenied, "foreign site")
+				}
+				return nil
+			}
+			if a, ok := cmd.Payload.(*testAsset); ok && a.SiteID == "s1" {
+				return nil
+			}
+			return fabriqerr.New(fabriqerr.CodePermissionDenied, "denied")
+		},
+	}
+	wrapped := policy.Wrap(fab, reg, pol)
+
+	deniedCases := []struct {
+		name string
+		cmd  command.Command
+	}{
+		{
+			name: "delete foreign static asset a2",
+			cmd:  command.Command{Entity: "asset", Op: command.OpDelete, AggID: "a2"},
+		},
+		{
+			name: "delete foreign dynamic note n2",
+			cmd:  command.Command{Entity: "note", Op: command.OpDelete, AggID: "n2"},
+		},
+		{
+			name: "update foreign asset a2 with hijack site_id",
+			cmd:  command.Command{Entity: "asset", Op: command.OpUpdate, AggID: "a2", Payload: &testAsset{Name: "Hijacked", SiteID: "s1", Status: "active"}},
+		},
+		{
+			name: "patch foreign asset a2 with hijack site_id",
+			cmd:  command.Command{Entity: "asset", Op: command.OpPatch, AggID: "a2", Patch: map[string]any{"name": "Patched", "site_id": "s1"}},
+		},
+		{
+			name: "upsert existing foreign asset a2 with hijack site_id",
+			cmd:  command.Command{Entity: "asset", Op: command.OpUpsert, AggID: "a2", Payload: &testAsset{Name: "UpsertHijack", SiteID: "s1", Status: "active"}},
+		},
+	}
+	for _, tc := range deniedCases {
+		if _, err := wrapped.Exec(ctx, tc.cmd); fabriqerr.CodeOf(err) != fabriqerr.CodePermissionDenied {
+			t.Errorf("%s: got err=%v (code=%q), want permission_denied", tc.name, err, fabriqerr.CodeOf(err))
+		}
+	}
+
+	// Atomic batch rejection: cmd 0 patches authorized a1, cmd 1 deletes foreign a2.
+	if _, err := wrapped.ExecBatch(ctx, []command.Command{
+		{Entity: "asset", Op: command.OpPatch, AggID: "a1", Patch: map[string]any{"status": "compromised"}},
+		{Entity: "asset", Op: command.OpDelete, AggID: "a2"},
+	}); fabriqerr.CodeOf(err) != fabriqerr.CodePermissionDenied {
+		t.Fatalf("batch with foreign delete: got err=%v (code=%q), want permission_denied", err, fabriqerr.CodeOf(err))
+	}
+	var a1 testAsset
+	if err := w.Rel.Get(ctx, "asset", "a1", &a1); err != nil {
+		t.Fatalf("reload a1: %v", err)
+	}
+	if a1.Status != "active" {
+		t.Fatalf("ExecBatch leaked patch onto a1: status=%q, want active", a1.Status)
+	}
+
+	// Allowed: OpPatch on authorized a1.
+	if _, err := wrapped.Exec(ctx, command.Command{Entity: "asset", Op: command.OpPatch, AggID: "a1", Patch: map[string]any{"status": "maintenance"}}); err != nil {
+		t.Fatalf("allowed OpPatch on a1 failed: %v", err)
+	}
+	// Allowed: OpUpsert on non-existent aggID in authorized site.
+	if _, err := wrapped.Exec(ctx, command.Command{Entity: "asset", Op: command.OpUpsert, AggID: "a_new", Payload: &testAsset{Name: "New", SiteID: "s1", Status: "active"}}); err != nil {
+		t.Fatalf("allowed OpUpsert on new a_new failed: %v", err)
+	}
+	// Allowed: ExecBatch creates a_batch_new and patches it in the same batch.
+	if _, err := wrapped.ExecBatch(ctx, []command.Command{
+		{Entity: "asset", Op: command.OpCreate, AggID: "a_batch_new", Payload: &testAsset{Name: "BatchNew", SiteID: "s1", Status: "active"}},
+		{Entity: "asset", Op: command.OpPatch, AggID: "a_batch_new", Patch: map[string]any{"status": "ready"}},
+	}); err != nil {
+		t.Fatalf("allowed create+patch batch failed: %v", err)
+	}
+}

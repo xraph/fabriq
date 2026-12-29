@@ -201,6 +201,7 @@ type RecallHTTPRequest struct {
 	Hops     int            `json:"hops,omitempty"`
 	Filters  []FilterCond   `json:"filters,omitempty"`
 	Altitude agent.Altitude `json:"altitude,omitempty"`
+	Explain  bool           `json:"explain,omitempty"`
 }
 
 type httpErrorBody struct {
@@ -616,6 +617,7 @@ func (h *HTTPHandler) handleRecall(w http.ResponseWriter, r *http.Request) {
 		Hops:     req.Hops,
 		Filters:  toQueryWhere(req.Filters),
 		Altitude: req.Altitude,
+		Explain:  req.Explain,
 	})
 	if recallErr != nil {
 		writeHTTPError(w, recallErr)

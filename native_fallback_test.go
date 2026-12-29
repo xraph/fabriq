@@ -25,10 +25,36 @@ func TestConfigValidate_NativeFallback(t *testing.T) {
 		t.Fatalf("valid NativeFallback config rejected: %v", err)
 	}
 
-	// Without NativeFallback, missing external engines must still fail.
+	// Without NativeFallback, missing external stores must still fail.
 	cfg.Postgres.NativeFallback = false
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected Validate to fail without NativeFallback when external stores are unset")
+	}
+
+	// NativeFallback with multi-shard must be rejected.
+	multiShard := Config{
+		Shards: []ShardConfig{
+			{ID: "s1", DSN: "postgres://u:p@localhost:5432/s1?sslmode=disable"},
+			{ID: "s2", DSN: "postgres://u:p@localhost:5432/s2?sslmode=disable"},
+		},
+		Postgres:    PostgresConfig{NativeFallback: true},
+		Projections: ProjectionsConfig{Graph: true, Search: true},
+	}
+	if err := multiShard.Validate(); err == nil {
+		t.Fatal("expected Validate to reject NativeFallback with multiple shards")
+	}
+
+	// NativeFallback with catalog mode must be rejected.
+	catalogCfg := Config{
+		Catalog: CatalogConfig{
+			DSN:         "postgres://u:p@localhost:5432/cat?sslmode=disable",
+			ClusterDSNs: map[string]string{"c1": "postgres://u:p@localhost:5432/c1?sslmode=disable"},
+		},
+		Postgres:    PostgresConfig{NativeFallback: true},
+		Projections: ProjectionsConfig{Graph: true, Search: true},
+	}
+	if err := catalogCfg.Validate(); err == nil {
+		t.Fatal("expected Validate to reject NativeFallback with catalog mode")
 	}
 }
 

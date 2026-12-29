@@ -102,3 +102,12 @@ func ScopeOrEmpty(ctx context.Context) string {
 	s, _ := ScopeFromContext(ctx)
 	return s
 }
+
+// WithoutScope returns a child context with any secondary scope cleared while
+// preserving the stamped tenant identity.
+func WithoutScope(ctx context.Context) context.Context {
+	if _, ok := ScopeFromContext(ctx); !ok {
+		return ctx
+	}
+	return context.WithValue(ctx, scopeKey{}, "")
+}

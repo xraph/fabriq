@@ -136,6 +136,7 @@ class RecallRequest:
     hops: int = 0
     filters: list[FilterCond] = field(default_factory=list)
     altitude: int = 0
+    explain: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"query": self.query}
@@ -151,6 +152,8 @@ class RecallRequest:
             out["filters"] = [f.to_dict() for f in self.filters]
         if self.altitude:
             out["altitude"] = self.altitude
+        if self.explain:
+            out["explain"] = True
         return out
 
 
@@ -164,6 +167,7 @@ class ContextItem:
     score: float
     source: list[str]
     tokens: int
+    explain: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ContextItem:
@@ -174,6 +178,7 @@ class ContextItem:
             score=float(data.get("score", 0.0)),
             source=[str(s) for s in data.get("source") or []],
             tokens=int(data.get("tokens", 0)),
+            explain=data.get("explain") if isinstance(data.get("explain"), dict) else None,
         )
 
 
@@ -186,6 +191,7 @@ class ContextPack:
     tokens: int
     warnings: list[str] = field(default_factory=list)
     bookmark: str = ""
+    explanation: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], bookmark: str = "") -> ContextPack:
@@ -195,6 +201,7 @@ class ContextPack:
             tokens=int(data.get("tokens", 0)),
             warnings=[str(w) for w in data.get("warnings") or []],
             bookmark=bookmark,
+            explanation=data.get("explanation") if isinstance(data.get("explanation"), dict) else None,
         )
 
 
