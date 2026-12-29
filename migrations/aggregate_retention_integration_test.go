@@ -26,6 +26,26 @@ func TestAggregateRetentionRollback(t *testing.T) {
 			if _, err = orchestrator.Migrate(ctx); err != nil {
 				t.Fatal(err)
 			}
+			// Roll back migrations newer than aggregate_retention so the next
+			// Rollback targets aggregate_retention itself.
+			var retentionVersion string
+			for _, candidate := range migrations.Group().Migrations() {
+				if candidate.Name == "aggregate_retention" {
+					retentionVersion = candidate.Version
+					break
+				}
+			}
+			var newer int
+			for _, candidate := range migrations.Group().Migrations() {
+				if retentionVersion != "" && candidate.Version > retentionVersion {
+					newer++
+				}
+			}
+			for range newer {
+				if _, err = orchestrator.Rollback(ctx); err != nil {
+					t.Fatalf("rollback newer migration: %v", err)
+				}
+			}
 			if name == "permanent_fence" {
 				if _, err = db.Exec(ctx, `INSERT INTO fabriq_aggregate_tombstones (tenant_id, entity, agg_id, scope_id, receipt) VALUES ('other-tenant', 'lessons', 'retired', 'private', '{"retained":"identity"}')`); err != nil {
 					t.Fatal(err)

@@ -425,3 +425,38 @@ func BenchmarkSearchApplier(b *testing.B) {
 		}
 	}
 }
+
+func TestSearchApplier_PropagatesScopeIDFromPayloadWhenEnvelopeScopeEmpty(t *testing.T) {
+	ap := projection.SearchApplier(testRegistry(t))
+	env := assetEnvelope(t, registry.VerbCreated, map[string]any{
+		"id": "A1", "tenant_id": "acme", "version": 7, "scope_id": "proj-1",
+		"name": "Pump", "serial": "SN-1",
+	})
+	// Simulate Postgres outbox relay where env.ScopeID is empty but payload carries scope_id.
+	env.ScopeID = ""
+
+	muts, err := ap.Apply(env)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if len(muts) != 1 {
+		t.Fatalf("got %d mutations, want 1", len(muts))
+	}
+	doc, ok := muts[0].(projection.DocIndex)
+	if !ok {
+		t.Fatalf("muts[0] = %T, want DocIndex", muts[0])
+	}
+	if got := doc.Doc["scope_id"]; got != "proj-1" {
+		t.Fatalf("Doc[scope_id] = %v, want proj-1", got)
+	}
+
+	// Explicit env.ScopeID still takes precedence when populated.
+	env.ScopeID = "proj-override"
+	muts2, err := ap.Apply(env)
+	if err != nil {
+		t.Fatalf("Apply override: %v", err)
+	}
+	if got := muts2[0].(projection.DocIndex).Doc["scope_id"]; got != "proj-override" {
+		t.Fatalf("Doc[scope_id] override = %v, want proj-override", got)
+	}
+}

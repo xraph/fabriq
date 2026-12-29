@@ -129,7 +129,9 @@ func (q *BranchedRelationalQuerier) ForkTenant(ctx context.Context, branchTenant
 			return Branch{}, aerr
 		}
 	}
-	if _, exists, gerr := q.branches.GetBranch(ctx, branchTenantID); gerr != nil {
+	// Query under branchTenantID so Postgres RLS (branch_tenant_id = app.tenant_id
+	// OR parent_tenant_id = app.tenant_id) reveals collisions owned by other parents.
+	if _, exists, gerr := q.branches.GetBranch(tenant.MustWithTenant(ctx, branchTenantID), branchTenantID); gerr != nil {
 		return Branch{}, gerr
 	} else if exists {
 		return Branch{}, fmt.Errorf("fabriq: branch tenant %q already exists: %w", branchTenantID, fabriqerr.ErrConflict)

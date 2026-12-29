@@ -432,3 +432,66 @@ func TestForkTenant_HonorsBranchAuthorizer(t *testing.T) {
 		t.Fatalf("expected prefixed branch allowed, got %v", err)
 	}
 }
+
+type rlsSimBranchStore struct {
+	mu       sync.Mutex
+	branches map[string]history.Branch
+}
+
+func (s *rlsSimBranchStore) SaveBranch(_ context.Context, b history.Branch) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.branches[b.BranchTenantID]; exists {
+		return errors.New("ERROR: duplicate key value violates unique constraint (SQLSTATE 23505)")
+	}
+	s.branches[b.BranchTenantID] = b
+	return nil
+}
+
+func (s *rlsSimBranchStore) GetBranch(ctx context.Context, branchTenantID string) (history.Branch, bool, error) {
+	tid, err := tenant.Require(ctx)
+	if err != nil {
+		return history.Branch{}, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.branches[branchTenantID]
+	if !ok || (b.BranchTenantID != tid && b.ParentTenantID != tid) {
+		return history.Branch{}, false, nil
+	}
+	return b, true, nil
+}
+
+func (s *rlsSimBranchStore) ListBranches(ctx context.Context, parentTenantID string) ([]history.Branch, error) {
+	tid, err := tenant.Require(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []history.Branch
+	for _, b := range s.branches {
+		if b.ParentTenantID == parentTenantID && parentTenantID == tid {
+			out = append(out, b)
+		}
+	}
+	return out, nil
+}
+
+func TestForkTenant_RLSScopedBranchStoreDetectsForeignBranchCollision(t *testing.T) {
+	reg := testRegistry(t)
+	rel := newMemRel()
+	hs := history.NewMemoryHistoryStore()
+	bs := &rlsSimBranchStore{branches: map[string]history.Branch{}}
+	bq := history.NewBranchedRelationalQuerier(rel, hs, reg, history.WithBranchStore(bs))
+
+	betaCtx := tenant.MustWithTenant(context.Background(), "beta")
+	alphaCtx := tenant.MustWithTenant(context.Background(), "alpha")
+
+	if _, err := bq.ForkTenant(betaCtx, "shared-branch", time.Time{}); err != nil {
+		t.Fatalf("beta ForkTenant: %v", err)
+	}
+	if _, err := bq.ForkTenant(alphaCtx, "shared-branch", time.Time{}); !errors.Is(err, fabriqerr.ErrConflict) {
+		t.Fatalf("alpha colliding ForkTenant got %v, want errors.Is ErrConflict", err)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/xraph/grove/drivers/pgdriver"
@@ -262,7 +263,14 @@ func (s *HistoryStore) SaveBranch(ctx context.Context, b history.Branch) error {
 	if b.ParentTenantID != tid {
 		return fmt.Errorf("fabriq: branch parent %q does not match context tenant %q", b.ParentTenantID, tid)
 	}
-	return s.db.exec(ctx, saveBranchSQL, b.BranchTenantID, b.ParentTenantID, b.ForkedAt.UTC(), b.CreatedAt.UTC())
+	if err := s.db.exec(ctx, saveBranchSQL, b.BranchTenantID, b.ParentTenantID, b.ForkedAt.UTC(), b.CreatedAt.UTC()); err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "23505") || strings.Contains(msg, "duplicate key") {
+			return fmt.Errorf("fabriq: branch tenant %q already exists: %w", b.BranchTenantID, fabriqerr.ErrConflict)
+		}
+		return err
+	}
+	return nil
 }
 
 // GetBranch implements history.BranchStore.

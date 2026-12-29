@@ -93,6 +93,20 @@ func TestMigrate_CoreTablesExist(t *testing.T) {
 		"fabriq_dynamic_entity",
 		// Added by 0034 (static-mode tenant registry).
 		"fabriq_tenant",
+		// Added by 0037 (Postgres-native stream, search, and graph planes).
+		"fabriq_pg_streams",
+		"fabriq_pg_consumer_offsets",
+		"fabriq_pg_search_docs",
+		"fabriq_pg_graph_nodes",
+		"fabriq_pg_graph_edges",
+		// Added by 0038 (command idempotency).
+		"fabriq_command_idempotency",
+		// Added by 0039 (aggregate version history and tenant branches).
+		"fabriq_aggregate_history",
+		"fabriq_tenant_branches",
+		// Added by 0040 (durable domain reactors and DLQ).
+		"fabriq_reactor_receipts",
+		"fabriq_reactor_dlq",
 	} {
 		var n int
 		row := db.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_name = $1`, table)

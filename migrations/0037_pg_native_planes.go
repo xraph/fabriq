@@ -20,7 +20,8 @@ var migration0037PgNativePlanes = &migrate.Migration{
 	Version: "202612290037",
 	Comment: "Postgres-native stream, full-text search, and graph projection planes",
 	Up: func(ctx context.Context, exec migrate.Executor) error {
-		return execAll(ctx, exec, []string{
+		stmts := make([]string, 0, 28)
+		stmts = append(stmts,
 			`CREATE TABLE IF NOT EXISTS fabriq_pg_streams (
 				seq        BIGSERIAL PRIMARY KEY,
 				channel    TEXT NOT NULL,
@@ -59,13 +60,9 @@ var migration0037PgNativePlanes = &migrate.Migration{
 				ON fabriq_pg_search_docs USING GIN (doc)`,
 			`CREATE INDEX IF NOT EXISTS fabriq_pg_search_docs_lookup_idx
 				ON fabriq_pg_search_docs (tenant_id, target_index, version)`,
-			`ALTER TABLE fabriq_pg_search_docs ENABLE ROW LEVEL SECURITY`,
-			`ALTER TABLE fabriq_pg_search_docs FORCE ROW LEVEL SECURITY`,
-			`DROP POLICY IF EXISTS tenant_isolation ON fabriq_pg_search_docs`,
-			`CREATE POLICY tenant_isolation ON fabriq_pg_search_docs
-				USING (tenant_id = current_setting('app.tenant_id', true))
-				WITH CHECK (tenant_id = current_setting('app.tenant_id', true))`,
-
+		)
+		stmts = append(stmts, ScopeAwareTenantPolicy("fabriq_pg_search_docs")...)
+		stmts = append(stmts,
 			`CREATE TABLE IF NOT EXISTS fabriq_pg_graph_nodes (
 				tenant_id    TEXT NOT NULL,
 				graph        TEXT NOT NULL,
@@ -82,13 +79,9 @@ var migration0037PgNativePlanes = &migrate.Migration{
 				ON fabriq_pg_graph_nodes (tenant_id, graph, label)`,
 			`CREATE INDEX IF NOT EXISTS fabriq_pg_graph_nodes_extra_labels_idx
 				ON fabriq_pg_graph_nodes USING GIN (extra_labels)`,
-			`ALTER TABLE fabriq_pg_graph_nodes ENABLE ROW LEVEL SECURITY`,
-			`ALTER TABLE fabriq_pg_graph_nodes FORCE ROW LEVEL SECURITY`,
-			`DROP POLICY IF EXISTS tenant_isolation ON fabriq_pg_graph_nodes`,
-			`CREATE POLICY tenant_isolation ON fabriq_pg_graph_nodes
-				USING (tenant_id = current_setting('app.tenant_id', true))
-				WITH CHECK (tenant_id = current_setting('app.tenant_id', true))`,
-
+		)
+		stmts = append(stmts, ScopeAwareTenantPolicy("fabriq_pg_graph_nodes")...)
+		stmts = append(stmts,
 			`CREATE TABLE IF NOT EXISTS fabriq_pg_graph_edges (
 				tenant_id  TEXT NOT NULL,
 				graph      TEXT NOT NULL,
@@ -113,7 +106,8 @@ var migration0037PgNativePlanes = &migrate.Migration{
 			`CREATE POLICY tenant_isolation ON fabriq_pg_graph_edges
 				USING (tenant_id = current_setting('app.tenant_id', true))
 				WITH CHECK (tenant_id = current_setting('app.tenant_id', true))`,
-		})
+		)
+		return execAll(ctx, exec, stmts)
 	},
 	Down: func(ctx context.Context, exec migrate.Executor) error {
 		return execAll(ctx, exec, []string{
