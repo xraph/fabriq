@@ -70,6 +70,7 @@ class LiveWindow:
         if delta.stream_id:
             self.last_event_id = delta.stream_id
 
+        agg_id = delta.agg_id or (str(delta.row.get("id") or "") if isinstance(delta.row, dict) else "")
         op = delta.op
         if op == "snapshot":
             items = delta.rows if delta.rows is not None else []
@@ -81,15 +82,15 @@ class LiveWindow:
             return True
 
         if op in ("enter", "match"):
-            existing_idx = self._index_of(delta.agg_id)
+            existing_idx = self._index_of(agg_id)
             if existing_idx >= 0:
                 existing = self._entries[existing_idx]
                 if existing.version > 0 and delta.version > 0 and existing.version >= delta.version:
                     return False
                 self._entries.pop(existing_idx)
-            row = copy.deepcopy(delta.row) if delta.row is not None else {"id": delta.agg_id}
+            row = copy.deepcopy(delta.row) if delta.row is not None else {"id": agg_id}
             entry = _Entry(
-                agg_id=delta.agg_id or str(row.get("id") or ""),
+                agg_id=agg_id or str(row.get("id") or ""),
                 version=delta.version,
                 row=row,
                 cursor=copy.deepcopy(delta.cursor) if delta.cursor is not None else None,
@@ -99,14 +100,14 @@ class LiveWindow:
             return True
 
         if op in ("leave", "unmatch"):
-            idx = self._index_of(delta.agg_id, delta.old_index)
+            idx = self._index_of(agg_id, delta.old_index)
             if idx < 0:
                 return False
             self._entries.pop(idx)
             return True
 
         if op == "move":
-            idx = self._index_of(delta.agg_id, delta.old_index)
+            idx = self._index_of(agg_id, delta.old_index)
             if idx < 0:
                 return False
             entry = self._entries[idx]
@@ -126,7 +127,7 @@ class LiveWindow:
             return True
 
         if op == "update":
-            idx = self._index_of(delta.agg_id, delta.old_index)
+            idx = self._index_of(agg_id, delta.old_index)
             if idx < 0:
                 return False
             entry = self._entries[idx]

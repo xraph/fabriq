@@ -398,6 +398,65 @@ class FabriqClientTests(unittest.TestCase):
         self.assertEqual(pack.explanation, {"rrfK": 60, "channels": []})
         self.assertEqual(pack.items[0].explain, {"totalScore": 0.032, "channels": []})
 
+    def test_duplicate_enter_with_row_id_only_deduplicates(self) -> None:
+        win = LiveWindow()
+        self.assertTrue(
+            win.apply(LiveDelta(op="enter", version=1, new_index=0, row={"id": "r1", "name": "One"}))
+        )
+        # Duplicate enter omitting top-level agg_id must still match via row["id"].
+        self.assertFalse(
+            win.apply(LiveDelta(op="enter", version=1, new_index=0, row={"id": "r1", "name": "One"}))
+        )
+        self.assertEqual(len(win.rows), 1)
+        self.assertEqual(win.rows[0]["id"], "r1")
+
+        # Update and leave also resolve agg_id from row["id"] when top-level agg_id is empty.
+        self.assertTrue(
+            win.apply(LiveDelta(op="update", version=2, row={"id": "r1", "name": "Two"}))
+        )
+        self.assertEqual(win.rows[0]["name"], "Two")
+        self.assertTrue(win.apply(LiveDelta(op="leave", row={"id": "r1"})))
+        self.assertEqual(win.rows, [])
+
+    def test_filter_cond_or_match_unmatch_and_sse_http_error(self) -> None:
+        cond = FilterCond(
+            or_conds=[
+                FilterCond(column="colour", op="eq", value="red"),
+                FilterCond(column="name", op="eq", value="Cog"),
+            ]
+        )
+        self.assertEqual(
+            cond.to_dict(),
+            {
+                "or": [
+                    {"column": "colour", "op": "eq", "value": "red"},
+                    {"column": "name", "op": "eq", "value": "Cog"},
+                ]
+            },
+        )
+
+        win = LiveWindow()
+        self.assertTrue(win.apply(LiveDelta(op="match", agg_id="m1", version=1, row={"id": "m1"})))
+        self.assertEqual([r["id"] for r in win.rows], ["m1"])
+        self.assertTrue(win.apply(LiveDelta(op="unmatch", agg_id="m1")))
+        self.assertEqual(win.rows, [])
+
+        err_body = json.dumps(
+            {"error": {"code": "unauthorized", "message": "missing tenant", "retryable": False}}
+        ).encode()
+        http_err = HTTPError(
+            url="http://fabriq.local/api/v1/live",
+            code=401,
+            msg="Unauthorized",
+            hdrs=Message(),
+            fp=io.BytesIO(err_body),
+        )
+        client = FabriqClient("http://fabriq.local", opener=_RecordingOpener([http_err]))
+        with self.assertRaises(FabriqError) as ctx:
+            list(client.subscribe_sse("/api/v1/live", body={"entity": "widget"}))
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, "unauthorized")
+
 
 if __name__ == "__main__":
     unittest.main()

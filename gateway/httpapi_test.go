@@ -645,3 +645,147 @@ func TestHTTPAPI_RecallExplainForwarded(t *testing.T) {
 		t.Fatalf("missing item explain in response body: %s", rec.Body.String())
 	}
 }
+
+func TestHTTPAPI_UpsertAndInOrFilters(t *testing.T) {
+	world, fab := newTestWorld(t)
+	h, err := NewHTTPHandler(HTTPConfig{
+		Fabric:   fab,
+		Registry: world.Registry,
+		AuthFunc: headerAuth,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	hdrs := map[string]string{"X-Tenant-ID": testTenant}
+
+	// Upsert creates version 1 when absent.
+	rec := doJSONPost(t, h, "/api/v1/exec", map[string]any{
+		"entity":  "widget",
+		"op":      "upsert",
+		"agg_id":  "w-upsert-1",
+		"payload": map[string]any{"name": "Valve", "colour": "silver"},
+	}, hdrs)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upsert create status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var res1 ExecResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res1); err != nil {
+		t.Fatalf("decode upsert create: %v", err)
+	}
+	if res1.AggID != "w-upsert-1" || res1.Version != 1 {
+		t.Fatalf("unexpected upsert create response: %+v", res1)
+	}
+
+	// Upsert updates to version 2 when present.
+	rec = doJSONPost(t, h, "/api/v1/exec", map[string]any{
+		"entity":  "widget",
+		"op":      "upsert",
+		"agg_id":  "w-upsert-1",
+		"payload": map[string]any{"name": "Valve Pro", "colour": "gold"},
+	}, hdrs)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upsert update status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var res2 ExecResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res2); err != nil {
+		t.Fatalf("decode upsert update: %v", err)
+	}
+	if res2.Version != 2 {
+		t.Fatalf("upsert update version = %d, want 2", res2.Version)
+	}
+
+	// Seed two additional widgets for IN and OR query tests.
+	for _, p := range []map[string]any{
+		{"name": "Gear", "colour": "blue"},
+		{"name": "Spring", "colour": "red"},
+	} {
+		r := doJSONPost(t, h, "/api/v1/exec", map[string]any{
+			"entity":  "widget",
+			"op":      "create",
+			"payload": p,
+		}, hdrs)
+		if r.Code != http.StatusOK {
+			t.Fatalf("seed widget status = %d; body=%s", r.Code, r.Body.String())
+		}
+	}
+
+	// List with recursive OR group containing an IN predicate.
+	rec = doJSONPost(t, h, "/api/v1/query/list", map[string]any{
+		"entity": "widget",
+		"where": []map[string]any{
+			{
+				"or": []map[string]any{
+					{"column": "colour", "op": "in", "value": []string{"gold", "blue"}},
+					{"column": "name", "op": "eq", "value": "Spring"},
+				},
+			},
+		},
+	}, hdrs)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("in/or list status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Rows  []map[string]any `json:"rows"`
+		Count int              `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode in/or list: %v", err)
+	}
+	if listResp.Count != 3 || len(listResp.Rows) != 3 {
+		t.Fatalf("in/or count = %d (rows=%d), want 3; body=%s", listResp.Count, len(listResp.Rows), rec.Body.String())
+	}
+}
+
+func TestHTTPAPI_ContextTenantWithoutAuthFuncAndMaxBodyBytes(t *testing.T) {
+	world, fab := newTestWorld(t)
+	h, err := NewHTTPHandler(HTTPConfig{
+		Fabric:       fab,
+		Registry:     world.Registry,
+		MaxBodyBytes: 64,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+
+	// Middleware-stamped tenant context propagates when AuthFunc is nil.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/query/list", strings.NewReader(`{"entity":"widget"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(tenant.MustWithTenant(req.Context(), testTenant))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("context tenant status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Unstamped context without AuthFunc still fails with 401.
+	reqNoTenant := httptest.NewRequest(http.MethodPost, "/api/v1/query/list", strings.NewReader(`{"entity":"widget"}`))
+	reqNoTenant.Header.Set("Content-Type", "application/json")
+	recNoTenant := httptest.NewRecorder()
+	h.ServeHTTP(recNoTenant, reqNoTenant)
+	if recNoTenant.Code != http.StatusUnauthorized {
+		t.Fatalf("missing context tenant status = %d, want 401; body=%s", recNoTenant.Code, recNoTenant.Body.String())
+	}
+
+	// Oversized request body returns 413 with structured JSON error.
+	oversized := `{"entity":"widget","op":"create","payload":{"name":"` + strings.Repeat("x", 128) + `"}}`
+	reqBig := httptest.NewRequest(http.MethodPost, "/api/v1/exec", strings.NewReader(oversized))
+	reqBig.Header.Set("Content-Type", "application/json")
+	reqBig = reqBig.WithContext(tenant.MustWithTenant(reqBig.Context(), testTenant))
+	recBig := httptest.NewRecorder()
+	h.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want 413; body=%s", recBig.Code, recBig.Body.String())
+	}
+	var errBody struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(recBig.Body.Bytes(), &errBody); err != nil {
+		t.Fatalf("decode 413 body: %v", err)
+	}
+	if errBody.Error.Code != string(fabriqerr.CodeInvalidInput) || errBody.Error.Message == "" {
+		t.Fatalf("unexpected 413 error payload: %+v", errBody)
+	}
+}
