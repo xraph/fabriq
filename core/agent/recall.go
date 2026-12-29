@@ -101,12 +101,12 @@ func (t *Toolkit) recall(ctx context.Context, req RecallRequest) (ContextPack, e
 	if req.Explain {
 		start = time.Now()
 	}
-	srefs, sw, err := t.searchChannel(ctx, req, k)
+	srefs, searched, sw, err := t.searchChannel(ctx, req, k)
 	if err != nil {
 		return ContextPack{}, err
 	}
 	if req.Explain {
-		explanation.Channels = append(explanation.Channels, channelLatency("search", time.Since(start), len(srefs), false, sw))
+		explanation.Channels = append(explanation.Channels, channelLatency("search", time.Since(start), len(srefs), !searched, sw))
 	}
 	warnings = append(warnings, sw...)
 	if srefs != nil {
@@ -322,21 +322,21 @@ func (t *Toolkit) vectorChannel(ctx context.Context, req RecallRequest, k int) (
 }
 
 // searchChannel runs full-text search per searchable entity. Non-searchable
-// entities (no declared search index) are skipped silently.
-func (t *Toolkit) searchChannel(ctx context.Context, req RecallRequest, k int) ([]ref, []string, error) {
-	var refs []ref
-	var warnings []string
+// entities (no declared search index) are skipped silently. searched reports
+// whether at least one requested entity had a declared search index.
+func (t *Toolkit) searchChannel(ctx context.Context, req RecallRequest, k int) (refs []ref, searched bool, warnings []string, err error) {
 	for _, ent := range req.Entities {
 		e, ok := t.reg.Get(ent)
 		if !ok || e.Spec.Search.Index == "" {
 			continue
 		}
+		searched = true
 		var hits []map[string]any
-		if err := t.fab.Search().Search(ctx, query.SearchQuery{Entity: ent, Query: req.Query, Limit: k}, &hits); err != nil {
+		if searchErr := t.fab.Search().Search(ctx, query.SearchQuery{Entity: ent, Query: req.Query, Limit: k}, &hits); searchErr != nil {
 			if t.cfg.Strict {
-				return nil, nil, fmt.Errorf("agent: search %q: %w", ent, err)
+				return nil, searched, nil, fmt.Errorf("agent: search %q: %w", ent, searchErr)
 			}
-			warnings = append(warnings, fmt.Sprintf("search channel failed for %q: %v", ent, err))
+			warnings = append(warnings, fmt.Sprintf("search channel failed for %q: %v", ent, searchErr))
 			continue
 		}
 		for _, h := range hits {
@@ -347,5 +347,5 @@ func (t *Toolkit) searchChannel(ctx context.Context, req RecallRequest, k int) (
 			refs = append(refs, ref{Entity: ent, ID: id})
 		}
 	}
-	return refs, warnings, nil
+	return refs, searched, warnings, nil
 }
