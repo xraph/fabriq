@@ -38,12 +38,38 @@ type BranchStore interface {
 	ListBranches(ctx context.Context, parentTenantID string) ([]Branch, error)
 }
 
+// BranchAuthorizer validates whether parentTenantID may fork a new branch
+// named branchTenantID.
+type BranchAuthorizer func(ctx context.Context, parentTenantID, branchTenantID string) error
+
+// RequireParentPrefix returns a BranchAuthorizer requiring branchTenantID to
+// start with parentTenantID + sep (defaulting sep to "__" when empty).
+func RequireParentPrefix(sep string) BranchAuthorizer {
+	if sep == "" {
+		sep = "__"
+	}
+	return func(_ context.Context, parentTenantID, branchTenantID string) error {
+		if !strings.HasPrefix(branchTenantID, parentTenantID+sep) {
+			return fabriqerr.New(
+				fabriqerr.CodePermissionDenied,
+				fmt.Sprintf("branch tenant %q must start with prefix %q", branchTenantID, parentTenantID+sep),
+			)
+		}
+		return nil
+	}
+}
+
 // BranchOption configures a BranchedRelationalQuerier.
 type BranchOption func(*BranchedRelationalQuerier)
 
 // WithBranchStore supplies a persistent BranchStore implementation.
 func WithBranchStore(store BranchStore) BranchOption {
 	return func(q *BranchedRelationalQuerier) { q.branches = store }
+}
+
+// WithBranchAuthorizer installs a hook authorizing ForkTenant requests.
+func WithBranchAuthorizer(fn BranchAuthorizer) BranchOption {
+	return func(q *BranchedRelationalQuerier) { q.authorizer = fn }
 }
 
 // WithBranchClock overrides the clock used for CreatedAt and zero fork times.
@@ -60,11 +86,12 @@ func WithBranchClock(now func() time.Time) BranchOption {
 // straight through; reads for branch tenants check branch writes first, honor
 // branch tombstones, and fall back to parent AsOf(forkedAt) for untouched rows.
 type BranchedRelationalQuerier struct {
-	base     query.RelationalQuerier
-	history  HistoryStore
-	reg      *registry.Registry
-	branches BranchStore
-	now      func() time.Time
+	base       query.RelationalQuerier
+	history    HistoryStore
+	reg        *registry.Registry
+	branches   BranchStore
+	authorizer BranchAuthorizer
+	now        func() time.Time
 }
 
 var _ query.RelationalQuerier = (*BranchedRelationalQuerier)(nil)
@@ -97,10 +124,18 @@ func (q *BranchedRelationalQuerier) ForkTenant(ctx context.Context, branchTenant
 	if branchTenantID == parentID {
 		return Branch{}, fmt.Errorf("fabriq: branch tenant %q cannot fork from itself", branchTenantID)
 	}
+	if q.authorizer != nil {
+		if aerr := q.authorizer(ctx, parentID, branchTenantID); aerr != nil {
+			return Branch{}, aerr
+		}
+	}
 	if _, exists, gerr := q.branches.GetBranch(ctx, branchTenantID); gerr != nil {
 		return Branch{}, gerr
 	} else if exists {
-		return Branch{}, fmt.Errorf("fabriq: branch tenant %q already exists", branchTenantID)
+		return Branch{}, fmt.Errorf("fabriq: branch tenant %q already exists: %w", branchTenantID, fabriqerr.ErrConflict)
+	}
+	if cerr := q.ensureBranchEmpty(ctx, branchTenantID); cerr != nil {
+		return Branch{}, cerr
 	}
 	now := q.now().UTC()
 	if at.IsZero() {
@@ -116,6 +151,46 @@ func (q *BranchedRelationalQuerier) ForkTenant(ctx context.Context, branchTenant
 		return Branch{}, err
 	}
 	return b, nil
+}
+
+func (q *BranchedRelationalQuerier) ensureBranchEmpty(ctx context.Context, branchTenantID string) error {
+	if q.reg == nil {
+		return nil
+	}
+	branchCtx := tenant.MustWithTenant(ctx, branchTenantID)
+	lister, hasLister := q.history.(EntityHistoryLister)
+	for _, ent := range q.reg.All() {
+		if ent.Binding == nil {
+			continue
+		}
+		if ent.Binding.IsDynamic() {
+			var dynRows []map[string]any
+			if err := q.base.List(branchCtx, ent.Spec.Name, query.ListQuery{Limit: 1}, &dynRows); err != nil {
+				return err
+			}
+			if len(dynRows) > 0 {
+				return fmt.Errorf("fabriq: branch tenant %q already contains data: %w", branchTenantID, fabriqerr.ErrConflict)
+			}
+		} else {
+			slicePtr := reflect.New(reflect.SliceOf(reflect.PointerTo(ent.Binding.ModelType())))
+			if err := q.base.List(branchCtx, ent.Spec.Name, query.ListQuery{Limit: 1}, slicePtr.Interface()); err != nil {
+				return err
+			}
+			if slicePtr.Elem().Len() > 0 {
+				return fmt.Errorf("fabriq: branch tenant %q already contains data: %w", branchTenantID, fabriqerr.ErrConflict)
+			}
+		}
+		if hasLister {
+			recs, err := lister.ListAsOfTime(branchCtx, ent.Spec.Name, farFuture)
+			if err != nil {
+				return err
+			}
+			if len(recs) > 0 {
+				return fmt.Errorf("fabriq: branch tenant %q already contains data: %w", branchTenantID, fabriqerr.ErrConflict)
+			}
+		}
+	}
+	return nil
 }
 
 // Get implements query.RelationalQuerier.

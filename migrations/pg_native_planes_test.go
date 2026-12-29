@@ -38,8 +38,8 @@ func TestMigration0037PgNativePlanes_RegisteredAndHead(t *testing.T) {
 	if found.Name != "pg_native_planes" {
 		t.Fatalf("name = %q, want pg_native_planes", found.Name)
 	}
-	if got := HeadVersion(); got != "202612290037" {
-		t.Fatalf("HeadVersion() = %q, want 202612290037", got)
+	if got := HeadVersion(); got != "202612290040" {
+		t.Fatalf("HeadVersion() = %q, want 202612290040", got)
 	}
 }
 

@@ -99,7 +99,7 @@ func structuralColumn(col string) (string, bool) {
 	}
 }
 
-func structuralCondSQL(col string, c query.Cond, ph func() string) (string, []any, error) {
+func structuralCondSQL(col string, c query.Cond, ph func() string) (expr string, args []any, err error) {
 	switch c.Op {
 	case query.OpEq, query.OpNe, query.OpGt, query.OpGte, query.OpLt, query.OpLte, query.OpLike, query.OpILike:
 		return fmt.Sprintf("%s %s %s", col, sqlOps[c.Op], ph()), []any{c.Value}, nil
@@ -116,7 +116,7 @@ func structuralCondSQL(col string, c query.Cond, ph func() string) (string, []an
 	}
 }
 
-func sortExpr(col string, argN *int) (string, []any) {
+func sortExpr(col string, argN *int) (expr string, args []any) {
 	if s, ok := structuralColumn(col); ok {
 		return s, nil
 	}

@@ -482,3 +482,104 @@ func TestHTTPAPI_AuthMethodAndErrorSanitization(t *testing.T) {
 		t.Fatalf("timeout err status = %d, want 504; body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHTTPGateway_PatchIdempotencyAndNativeBookmark(t *testing.T) {
+	world, fab := newTestWorld(t)
+	h, err := NewHTTPHandler(HTTPConfig{
+		Fabric:   fab,
+		Registry: world.Registry,
+		AuthFunc: headerAuth,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	hdrs := map[string]string{"X-Tenant-ID": testTenant}
+
+	// Create with idempotency key and causation metadata.
+	createBody := map[string]any{
+		"entity":          "widget",
+		"op":              "create",
+		"agg_id":          "w-patch-1",
+		"payload":         map[string]any{"name": "Alpha", "colour": "blue"},
+		"idempotency_key": "idem-create-1",
+		"actor_id":        "user-1",
+		"causation_id":    "cause-1",
+		"correlation_id":  "corr-1",
+	}
+	rec1 := doJSONPost(t, h, "/api/v1/exec", createBody, hdrs)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("create status = %d, body = %s", rec1.Code, rec1.Body.String())
+	}
+	var res1 ExecResponse
+	if err := json.Unmarshal(rec1.Body.Bytes(), &res1); err != nil {
+		t.Fatal(err)
+	}
+	if res1.Bookmark == "" || rec1.Header().Get(HeaderBookmark) != res1.Bookmark {
+		t.Fatalf("expected bookmark header to match body: hdr=%q body=%q", rec1.Header().Get(HeaderBookmark), res1.Bookmark)
+	}
+
+	// Idempotent replay returns identical result without advancing version.
+	recReplay := doJSONPost(t, h, "/api/v1/exec", createBody, hdrs)
+	if recReplay.Code != http.StatusOK {
+		t.Fatalf("replay status = %d, body = %s", recReplay.Code, recReplay.Body.String())
+	}
+	var resReplay ExecResponse
+	if err := json.Unmarshal(recReplay.Body.Bytes(), &resReplay); err != nil {
+		t.Fatal(err)
+	}
+	if resReplay.EventID != res1.EventID || resReplay.Version != res1.Version {
+		t.Fatalf("replay mismatch: got=%+v want=%+v", resReplay, res1)
+	}
+
+	// Conflicting payload under same idempotency key -> 409 Conflict.
+	conflictBody := map[string]any{
+		"entity":          "widget",
+		"op":              "create",
+		"agg_id":          "w-patch-1",
+		"payload":         map[string]any{"name": "Different", "colour": "red"},
+		"idempotency_key": "idem-create-1",
+	}
+	recConflict := doJSONPost(t, h, "/api/v1/exec", conflictBody, hdrs)
+	if recConflict.Code != http.StatusConflict {
+		t.Fatalf("conflict status = %d, want 409; body=%s", recConflict.Code, recConflict.Body.String())
+	}
+
+	// OpPatch updates only the specified field.
+	recPatch := doJSONPost(t, h, "/api/v1/exec", map[string]any{
+		"entity":         "widget",
+		"op":             "patch",
+		"agg_id":         "w-patch-1",
+		"patch":          map[string]any{"name": "Beta"},
+		"actor_id":       "user-2",
+		"causation_id":   res1.EventID,
+		"correlation_id": "corr-1",
+	}, map[string]string{"X-Tenant-ID": testTenant, HeaderBookmark: res1.Bookmark})
+	if recPatch.Code != http.StatusOK {
+		t.Fatalf("patch status = %d, want 200; body=%s", recPatch.Code, recPatch.Body.String())
+	}
+	var resPatch ExecResponse
+	if err := json.Unmarshal(recPatch.Body.Bytes(), &resPatch); err != nil {
+		t.Fatal(err)
+	}
+	if resPatch.Version != 2 {
+		t.Fatalf("patch version = %d, want 2", resPatch.Version)
+	}
+
+	// Verify row merged properly (colour preserved).
+	recGet := doJSONPost(t, h, "/api/v1/query/get", map[string]any{
+		"entity": "widget",
+		"id":     "w-patch-1",
+	}, hdrs)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("get status = %d, body = %s", recGet.Code, recGet.Body.String())
+	}
+	var gotResp struct {
+		Row map[string]any `json:"row"`
+	}
+	if err := json.Unmarshal(recGet.Body.Bytes(), &gotResp); err != nil {
+		t.Fatal(err)
+	}
+	if gotResp.Row["name"] != "Beta" || gotResp.Row["colour"] != "blue" {
+		t.Fatalf("patched row = %+v, want name=Beta colour=blue", gotResp.Row)
+	}
+}

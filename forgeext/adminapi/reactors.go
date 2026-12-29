@@ -71,6 +71,9 @@ func (c *adminController) registerReactorRoutes(r forge.Router) error {
 }
 
 func (c *adminController) handleListReactors(ctx forge.Context) error {
+	if err := c.requireCap(ctx, "reactors.read"); err != nil {
+		return err
+	}
 	svc := c.ext.resolveReactors()
 	if svc == nil {
 		return ctx.JSON(http.StatusNotImplemented, map[string]string{
@@ -96,6 +99,9 @@ func (c *adminController) handleListReactors(ctx forge.Context) error {
 }
 
 func (c *adminController) handleListReactorDLQ(ctx forge.Context) error {
+	if err := c.requireCap(ctx, "reactors.read"); err != nil {
+		return err
+	}
 	svc := c.ext.resolveReactors()
 	if svc == nil {
 		return ctx.JSON(http.StatusNotImplemented, map[string]string{
@@ -174,6 +180,9 @@ func (c *adminController) handleListReactorDLQ(ctx forge.Context) error {
 }
 
 func (c *adminController) handleReplayReactorDLQ(ctx forge.Context) error {
+	if err := c.requireCap(ctx, "reactors.admin"); err != nil {
+		return err
+	}
 	svc := c.ext.resolveReactors()
 	if svc == nil {
 		return ctx.JSON(http.StatusNotImplemented, map[string]string{

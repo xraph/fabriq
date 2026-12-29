@@ -120,6 +120,25 @@ func TestWireNativeFallback_SelectiveAndEngineAssembly(t *testing.T) {
 	}
 }
 
+func TestGuardedTablesCoversWorkerNoRLSTables(t *testing.T) {
+	cfg := Config{}
+	got := make(map[string]bool)
+	for _, tbl := range cfg.guardedTables() {
+		got[tbl] = true
+	}
+	for _, want := range []string{
+		"tag_readings",
+		"fabriq_pg_streams",
+		"fabriq_pg_consumer_offsets",
+		"fabriq_reactor_receipts",
+		"fabriq_reactor_dlq",
+	} {
+		if !got[want] {
+			t.Errorf("guardedTables() missing %q (got %v)", want, cfg.guardedTables())
+		}
+	}
+}
+
 func containsSub(s, sub string) bool {
 	return len(s) >= len(sub) && (s == sub || indexSub(s, sub) >= 0)
 }

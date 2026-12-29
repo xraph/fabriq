@@ -80,6 +80,9 @@ func (c *adminController) registerLineageRoutes(r forge.Router) error {
 
 // handleLineage serves GET {BasePath}/lineage/:entity/:id.
 func (c *adminController) handleLineage(ctx forge.Context) error {
+	if err := c.requireCap(ctx, "lineage.read"); err != nil {
+		return err
+	}
 	entityName := ctx.Param("entity")
 	id := ctx.Param("id")
 	if entityName == "" || id == "" {

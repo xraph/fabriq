@@ -27,6 +27,7 @@ import (
 // It adds no query capability beyond the ports — just typing. The graph,
 // search and vector queriers are optional; the relational one is required.
 type Repo[T any] struct {
+	reg      *registry.Registry
 	rel      RelationalQuerier
 	graph    GraphQuerier
 	search   SearchQuerier
@@ -60,7 +61,7 @@ func For[T any](reg *registry.Registry, rel RelationalQuerier) (*Repo[T], error)
 			selfRels[e.Rel] = struct{}{}
 		}
 	}
-	return &Repo[T]{rel: rel, entity: ent.Spec.Name, node: ent.Spec.GraphNode, selfRels: selfRels}, nil
+	return &Repo[T]{reg: reg, rel: rel, entity: ent.Spec.Name, node: ent.Spec.GraphNode, selfRels: selfRels}, nil
 }
 
 // WithGraph attaches the graph querier (enables Traverse).

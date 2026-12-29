@@ -984,9 +984,16 @@ func liveGraphResolver(repo projection.StateRepo) falkordb.TargetResolver {
 }
 
 // guardedTables lists tenant tables outside RLS that the raw-SQL guard
-// must cover. The Timescale readings table is the standing member.
+// must cover. The Timescale readings table is the standing member, alongside
+// the worker-plane stream and reactor tables that store tenant_id without RLS.
 func (c Config) guardedTables() []string {
-	return []string{"tag_readings"}
+	return []string{
+		"tag_readings",
+		"fabriq_pg_streams",
+		"fabriq_pg_consumer_offsets",
+		"fabriq_reactor_receipts",
+		"fabriq_reactor_dlq",
+	}
 }
 
 // withTailer is the internal option wiring the hub pump (kept off the
@@ -1131,18 +1138,20 @@ func (s *Stores) graphAdapter() graphBackend {
 
 // EventPublisher returns the active event publisher (Redis or Postgres-native).
 func (s *Stores) EventPublisher() event.Publisher {
-	if a := s.streamAdapter(); a != nil {
-		return a
+	a := s.streamAdapter()
+	if a == nil {
+		return nil
 	}
-	return nil
+	return a
 }
 
 // EventSource returns the active event consumer source (Redis or Postgres-native).
 func (s *Stores) EventSource() projection.Source {
-	if a := s.streamAdapter(); a != nil {
-		return a
+	a := s.streamAdapter()
+	if a == nil {
+		return nil
 	}
-	return nil
+	return a
 }
 
 // StreamConfigured reports whether an event stream backend is available.

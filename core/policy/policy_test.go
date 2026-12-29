@@ -601,3 +601,61 @@ func TestAgentToolkitRecallRespectsPolicy(t *testing.T) {
 		t.Fatalf("Recall missing authorized items: %+v", pack.Items)
 	}
 }
+
+type fakeLiveFabric struct {
+	query.Fabric
+	lastQuery livequery.LiveQuery
+	called    bool
+}
+
+func (f *fakeLiveFabric) LiveQuery(_ context.Context, q livequery.LiveQuery) (livequery.Snapshot, <-chan livequery.LiveDelta, *livequery.Handle, error) {
+	f.called = true
+	f.lastQuery = q
+	ch := make(chan livequery.LiveDelta)
+	close(ch)
+	return livequery.Snapshot{SubID: "sub-1"}, ch, nil, nil
+}
+
+func TestWrap_PreservesAndConstrainsLiveQuery(t *testing.T) {
+	reg, _, fab, ctx := newTestEnv(t)
+	pol := stubPolicy{
+		read: func(_ context.Context, entity string) (policy.Decision, error) {
+			if entity == "asset" {
+				return policy.Decision{Filter: query.Where{query.Eq("site_id", "s1")}}, nil
+			}
+			return policy.Decision{DenyAll: true}, nil
+		},
+	}
+
+	// Base without LiveQuery returns ErrNotImplemented.
+	type liveCapable interface {
+		LiveQuery(ctx context.Context, q livequery.LiveQuery) (livequery.Snapshot, <-chan livequery.LiveDelta, *livequery.Handle, error)
+	}
+	noLive := policy.Wrap(fab, reg, pol).(liveCapable)
+	if _, _, _, err := noLive.LiveQuery(ctx, livequery.LiveQuery{Entity: "asset", Limit: 5}); !errors.Is(err, fabriqerr.ErrStoreNotConfigured) {
+		t.Fatalf("base without LiveQuery expected ErrStoreNotConfigured, got %v", err)
+	}
+
+	// Base with LiveQuery gets policy filter injected and denied entities blocked.
+	lf := &fakeLiveFabric{Fabric: fab}
+	wrapped := policy.Wrap(lf, reg, pol).(liveCapable)
+
+	if _, _, _, err := wrapped.LiveQuery(ctx, livequery.LiveQuery{Entity: "secret", Limit: 5}); fabriqerr.CodeOf(err) != fabriqerr.CodePermissionDenied {
+		t.Fatalf("denied entity expected permission_denied, got %v", err)
+	}
+	if lf.called {
+		t.Fatal("denied LiveQuery must not reach base fabric")
+	}
+
+	orig := livequery.LiveQuery{Entity: "asset", Where: query.Where{query.Eq("kind", "pump")}, Limit: 5}
+	snap, _, _, err := wrapped.LiveQuery(ctx, orig)
+	if err != nil {
+		t.Fatalf("allowed LiveQuery failed: %v", err)
+	}
+	if snap.SubID != "sub-1" || !lf.called {
+		t.Fatalf("unexpected LiveQuery result: snap=%+v called=%v", snap, lf.called)
+	}
+	if len(orig.Where) != 1 || len(lf.lastQuery.Where) != 2 {
+		t.Fatalf("expected non-mutating policy filter injection: orig=%d forwarded=%d", len(orig.Where), len(lf.lastQuery.Where))
+	}
+}

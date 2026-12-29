@@ -108,8 +108,13 @@ type ExecRequest struct {
 	Op              string          `json:"op"`
 	AggID           string          `json:"agg_id,omitempty"`
 	Payload         json.RawMessage `json:"payload,omitempty"`
+	Patch           map[string]any  `json:"patch,omitempty"`
 	ExpectedVersion *int64          `json:"expected_version,omitempty"`
 	SkipTypeCheck   bool            `json:"skip_type_check,omitempty"`
+	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
+	ActorID         string          `json:"actor_id,omitempty"`
+	CausationID     string          `json:"causation_id,omitempty"`
+	CorrelationID   string          `json:"correlation_id,omitempty"`
 }
 
 // ExecResponse is the JSON response for POST /api/v1/exec.
@@ -257,6 +262,7 @@ func (h *HTTPHandler) prepareContext(w http.ResponseWriter, r *http.Request) (co
 	bm := strings.TrimSpace(r.Header.Get(HeaderBookmark))
 	if bm != "" {
 		ctx = WithBookmark(ctx, bm)
+		ctx = command.WithBookmark(ctx, bm)
 	}
 	return ctx, bm, true
 }
@@ -292,8 +298,19 @@ func (h *HTTPHandler) parseCommand(req ExecRequest) (command.Command, error) {
 		AggID:           req.AggID,
 		ExpectedVersion: req.ExpectedVersion,
 		SkipTypeCheck:   req.SkipTypeCheck,
+		IdempotencyKey:  req.IdempotencyKey,
+		ActorID:         req.ActorID,
+		CausationID:     req.CausationID,
+		CorrelationID:   req.CorrelationID,
 	}
 	if op == command.OpDelete {
+		return cmd, nil
+	}
+	if op == command.OpPatch {
+		if len(req.Patch) == 0 {
+			return command.Command{}, fabriqerr.New(fabriqerr.CodeInvalidInput, "Field 'patch' is required for patch commands.")
+		}
+		cmd.Patch = req.Patch
 		return cmd, nil
 	}
 	trimmed := strings.TrimSpace(string(req.Payload))
@@ -328,6 +345,8 @@ func parseCommandOp(raw string) (command.Op, error) {
 		return command.OpCreate, nil
 	case "update":
 		return command.OpUpdate, nil
+	case "patch":
+		return command.OpPatch, nil
 	case "delete":
 		return command.OpDelete, nil
 	case "upsert":
@@ -654,6 +673,13 @@ func writeHTTPError(w http.ResponseWriter, err error) {
 				"expected": strconv.FormatInt(vc.Expected, 10),
 				"actual":   strconv.FormatInt(vc.Actual, 10),
 			}},
+		}})
+		return
+	}
+	if errors.Is(err, fabriqerr.ErrConflict) {
+		writeJSON(w, http.StatusConflict, httpErrorBody{Error: httpErrorPayload{
+			Code:    string(fabriqerr.CodeVersionConflict),
+			Message: err.Error(),
 		}})
 		return
 	}

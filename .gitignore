@@ -26,3 +26,7 @@ config.local.yaml
 # local parallel agent worktrees
 /.worktrees/
 /.claude/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

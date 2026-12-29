@@ -200,13 +200,13 @@ func (a *Adapter) stampSearchPath(ctx context.Context, tx *pgdriver.PgTx) error 
 }
 
 // Close releases the connection pool. For a borrowed grove (OpenWithGrove) it
-// is a no-op: the host owns the handle's lifecycle.
+// leaves the pool to the host, while still closing the adapter's notify coalescer.
 func (a *Adapter) Close() error {
-	if !a.owned {
-		return nil
-	}
 	if a.coalescer != nil {
 		_ = a.coalescer.Close()
+	}
+	if !a.owned {
+		return nil
 	}
 	return a.gdb.Close()
 }

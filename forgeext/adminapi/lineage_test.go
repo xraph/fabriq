@@ -280,3 +280,23 @@ func TestMeta_LineageCapability(t *testing.T) {
 		t.Errorf("lineage.read capability not advertised: %v", got.Capabilities)
 	}
 }
+
+func TestLineage_AuthorizerEnforced(t *testing.T) {
+	world, id := buildLineageWorld(t)
+
+	deny := AuthorizerFunc(func(_ context.Context, capName string) (bool, error) {
+		return capName != "lineage.read", nil
+	})
+	hDeny := buildHandler(t, fakeBackedAdminExt(t, world, WithAuthorizer(deny)))
+	if rec := doInProcess(t, hDeny, http.MethodGet, "/admin/lineage/widget/"+id, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("lineage denied status = %d, want 403", rec.Code)
+	}
+
+	errAuth := AuthorizerFunc(func(_ context.Context, _ string) (bool, error) {
+		return false, errors.New("authz unavailable")
+	})
+	hErr := buildHandler(t, fakeBackedAdminExt(t, world, WithAuthorizer(errAuth)))
+	if rec := doInProcess(t, hErr, http.MethodGet, "/admin/lineage/widget/"+id, nil); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("lineage authz err status = %d, want 500", rec.Code)
+	}
+}

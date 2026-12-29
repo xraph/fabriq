@@ -73,7 +73,8 @@ func (t *pgRelayTx) StampSearchPath(ctx context.Context, searchPath string) erro
 func (t *pgRelayTx) SelectUnpublished(ctx context.Context, limit int) ([]outboxScanRow, error) {
 	var rows []outboxScanRow
 	const sel = `SELECT id, tenant_id, aggregate, agg_id, version, type, at::text AS at,
-			payload_schema_version, payload::text AS payload, traceparent
+			payload_schema_version, payload::text AS payload, traceparent,
+			changed_fields::text AS changed_fields, actor_id, causation_id, correlation_id
 		FROM fabriq_outbox
 		WHERE published_at IS NULL AND erased_at IS NULL
 		ORDER BY id
@@ -305,6 +306,10 @@ type outboxScanRow struct {
 	PayloadSchemaVersion int    `grove:"payload_schema_version"`
 	Payload              string `grove:"payload"`
 	Traceparent          string `grove:"traceparent"`
+	ChangedFields        string `grove:"changed_fields"`
+	ActorID              string `grove:"actor_id"`
+	CausationID          string `grove:"causation_id"`
+	CorrelationID        string `grove:"correlation_id"`
 }
 
 func (r *Relay) drainOnce(ctx context.Context) (int, error) {
@@ -497,6 +502,12 @@ func (row outboxScanRow) envelope() (event.Envelope, error) {
 	if err != nil {
 		return event.Envelope{}, err
 	}
+	var changedFields []string
+	if row.ChangedFields != "" && row.ChangedFields != "[]" {
+		if uerr := json.Unmarshal([]byte(row.ChangedFields), &changedFields); uerr != nil {
+			return event.Envelope{}, fmt.Errorf("fabriq: decode changed_fields for outbox %s: %w", row.ID, uerr)
+		}
+	}
 	return event.Envelope{
 		ID:                   row.ID,
 		TenantID:             row.TenantID,
@@ -508,5 +519,9 @@ func (row outboxScanRow) envelope() (event.Envelope, error) {
 		PayloadSchemaVersion: row.PayloadSchemaVersion,
 		Payload:              json.RawMessage(row.Payload),
 		Traceparent:          row.Traceparent,
+		ChangedFields:        changedFields,
+		ActorID:              row.ActorID,
+		CausationID:          row.CausationID,
+		CorrelationID:        row.CorrelationID,
 	}, nil
 }

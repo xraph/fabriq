@@ -9,28 +9,32 @@ import (
 	"github.com/xraph/grove/migrate"
 )
 
-type recordingExecutor struct {
+type reactorsRecordingExecutor struct {
 	stmts []string
 }
 
-func (e *recordingExecutor) Exec(_ context.Context, query string, _ ...any) (driver.Result, error) {
+func (e *reactorsRecordingExecutor) Exec(_ context.Context, query string, _ ...any) (driver.Result, error) {
 	e.stmts = append(e.stmts, query)
 	return nil, nil
 }
 
-func (e *recordingExecutor) Query(context.Context, string, ...any) (driver.Rows, error) {
+func (e *reactorsRecordingExecutor) Query(context.Context, string, ...any) (driver.Rows, error) {
 	return nil, nil
 }
 
-func (e *recordingExecutor) EnsureMigrationTable(context.Context) error { return nil }
-func (e *recordingExecutor) EnsureLockTable(context.Context) error      { return nil }
-func (e *recordingExecutor) AcquireLock(context.Context, string) error  { return nil }
-func (e *recordingExecutor) ReleaseLock(context.Context) error          { return nil }
-func (e *recordingExecutor) ListApplied(context.Context) ([]*migrate.AppliedMigration, error) {
+func (e *reactorsRecordingExecutor) EnsureMigrationTable(context.Context) error { return nil }
+func (e *reactorsRecordingExecutor) EnsureLockTable(context.Context) error      { return nil }
+func (e *reactorsRecordingExecutor) AcquireLock(context.Context, string) error  { return nil }
+func (e *reactorsRecordingExecutor) ReleaseLock(context.Context) error          { return nil }
+func (e *reactorsRecordingExecutor) ListApplied(context.Context) ([]*migrate.AppliedMigration, error) {
 	return nil, nil
 }
-func (e *recordingExecutor) RecordApplied(context.Context, *migrate.Migration) error { return nil }
-func (e *recordingExecutor) RemoveApplied(context.Context, *migrate.Migration) error { return nil }
+func (e *reactorsRecordingExecutor) RecordApplied(context.Context, *migrate.Migration) error {
+	return nil
+}
+func (e *reactorsRecordingExecutor) RemoveApplied(context.Context, *migrate.Migration) error {
+	return nil
+}
 
 func TestReactorsDLQMigrationRegistered(t *testing.T) {
 	var found *migrate.Migration
@@ -47,7 +51,7 @@ func TestReactorsDLQMigrationRegistered(t *testing.T) {
 		t.Fatalf("name = %q, want reactors_dlq", found.Name)
 	}
 
-	exec := &recordingExecutor{}
+	exec := &reactorsRecordingExecutor{}
 	if err := found.Up(context.Background(), exec); err != nil {
 		t.Fatalf("Up: %v", err)
 	}

@@ -184,3 +184,96 @@ func TestRelay_PipelinedBatchMarkAndDrainMetrics(t *testing.T) {
 		t.Fatalf("unexpected snapshot after partial failure: %+v", snap)
 	}
 }
+
+func TestOutboxEnvelopeDecodesMetadataFields(t *testing.T) {
+	row := outboxScanRow{
+		ID:                   "01M",
+		TenantID:             "acme",
+		Aggregate:            "site",
+		AggID:                "S1",
+		Version:              2,
+		Type:                 "site.updated",
+		At:                   "2026-12-29T12:00:00Z",
+		PayloadSchemaVersion: 1,
+		Payload:              `{"name":"Alpha"}`,
+		Traceparent:          "00-abc-def-01",
+		ChangedFields:        `["name","status"]`,
+		ActorID:              "user-42",
+		CausationID:          "cmd-1",
+		CorrelationID:        "req-9",
+	}
+	env, err := row.envelope()
+	if err != nil {
+		t.Fatalf("envelope: %v", err)
+	}
+	wantFields := []string{"name", "status"}
+	if len(env.ChangedFields) != 2 || env.ChangedFields[0] != wantFields[0] || env.ChangedFields[1] != wantFields[1] {
+		t.Fatalf("ChangedFields = %v, want %v", env.ChangedFields, wantFields)
+	}
+	if env.ActorID != "user-42" || env.CausationID != "cmd-1" || env.CorrelationID != "req-9" {
+		t.Fatalf("metadata mismatch: %+v", env)
+	}
+}
+
+func TestStoreTx_AppendOutboxUsesCoalescerAndMetadata(t *testing.T) {
+	var sent []string
+	c := NewNotifyCoalescer("fabriq_outbox", func(_ context.Context, _ string, payload string) error {
+		sent = append(sent, payload)
+		return nil
+	})
+	defer func() { _ = c.Close() }()
+
+	var execSQL []string
+	runner := fakeRawRunner{
+		execFn: func(_ context.Context, sql string, _ []any) error {
+			execSQL = append(execSQL, sql)
+			return nil
+		},
+	}
+
+	stx := &storeTx{coalescer: c}
+	env := event.Envelope{
+		ID:                   "01OUT",
+		TenantID:             "acme",
+		Aggregate:            "note",
+		AggID:                "N1",
+		Version:              2,
+		Type:                 "note.updated",
+		PayloadSchemaVersion: 1,
+		Payload:              []byte(`{"title":"hi"}`),
+		ChangedFields:        []string{"title"},
+		ActorID:              "u1",
+		CausationID:          "c1",
+		CorrelationID:        "r1",
+	}
+	if err := stx.appendOutbox(context.Background(), runner, env); err != nil {
+		t.Fatalf("appendOutbox: %v", err)
+	}
+	if len(execSQL) != 1 {
+		t.Fatalf("expected 1 SQL statement (no in-tx pg_notify when coalescer active), got %d: %v", len(execSQL), execSQL)
+	}
+	for _, want := range []string{"changed_fields", "actor_id", "causation_id", "correlation_id"} {
+		if !strings.Contains(execSQL[0], want) {
+			t.Errorf("INSERT SQL missing %q: %s", want, execSQL[0])
+		}
+	}
+	if stx.lastNotifyID != "01OUT" {
+		t.Fatalf("lastNotifyID = %q, want 01OUT", stx.lastNotifyID)
+	}
+	if len(sent) != 0 {
+		t.Fatalf("coalescer notified before commit: %v", sent)
+	}
+	stx.flushNotify(context.Background())
+	if len(sent) != 1 || sent[0] != "01OUT" {
+		t.Fatalf("post-commit notify = %v, want [01OUT]", sent)
+	}
+
+	// Verify Close closes coalescer even when owned == false (OpenWithGrove).
+	a := &Adapter{owned: false, coalescer: c}
+	if err := a.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := c.Notify(context.Background(), "after-close"); !errors.Is(err, ErrCoalescerClosed) {
+		t.Fatalf("expected coalescer closed after Adapter.Close(), got %v", err)
+	}
+}

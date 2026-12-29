@@ -13,8 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xraph/forge"
-
 	"github.com/xraph/fabriq/core/event"
 	"github.com/xraph/fabriq/core/fabriqerr"
 	"github.com/xraph/fabriq/core/reactor"
@@ -26,15 +24,6 @@ func (noopReactorSource) EnsureGroup(context.Context, string) error { return nil
 func (noopReactorSource) Consume(ctx context.Context, _, _ string, _ func(string, event.Envelope) error) error {
 	<-ctx.Done()
 	return ctx.Err()
-}
-
-func buildHandler(t *testing.T, e *Extension) http.Handler {
-	t.Helper()
-	app := forge.NewApp(forge.AppConfig{Name: "admin-api-reactor-test", HTTPAddress: ":0"})
-	if err := app.RegisterController(newAdminController(e)); err != nil {
-		t.Fatalf("register controller: %v", err)
-	}
-	return app.Router().Handler()
 }
 
 func serveJSON(t *testing.T, h http.Handler, method, path string, body any) *httptest.ResponseRecorder {
@@ -235,5 +224,40 @@ func TestReactors_ListDLQMaxLimitPagination(t *testing.T) {
 	}
 	if len(got.Items) != 200 || got.NextCursor == "" {
 		t.Fatalf("items=%d nextCursor=%q, want 200 and non-empty cursor", len(got.Items), got.NextCursor)
+	}
+}
+
+func TestReactors_AuthorizerEnforced(t *testing.T) {
+	world := buildTestWorld(t)
+	mgr := reactor.NewManager()
+
+	denyRead := AuthorizerFunc(func(_ context.Context, capName string) (bool, error) {
+		return capName != "reactors.read", nil
+	})
+	hRead := buildHandler(t, fakeBackedAdminExt(t, world, WithReactors(mgr), WithAuthorizer(denyRead)))
+	if rec := serveJSON(t, hRead, http.MethodGet, "/admin/reactors", nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /admin/reactors denied status = %d, want 403", rec.Code)
+	}
+	if rec := serveJSON(t, hRead, http.MethodGet, "/admin/reactors/any/dlq", nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /admin/reactors/any/dlq denied status = %d, want 403", rec.Code)
+	}
+
+	denyAdmin := AuthorizerFunc(func(_ context.Context, capName string) (bool, error) {
+		return capName != "reactors.admin", nil
+	})
+	hAdmin := buildHandler(t, fakeBackedAdminExt(t, world, WithReactors(mgr), WithAuthorizer(denyAdmin)))
+	if rec := serveJSON(t, hAdmin, http.MethodPost, "/admin/reactors/any/dlq/id-1/replay", map[string]any{}); rec.Code != http.StatusForbidden {
+		t.Fatalf("POST replay denied status = %d, want 403", rec.Code)
+	}
+
+	errAuth := AuthorizerFunc(func(_ context.Context, _ string) (bool, error) {
+		return false, errors.New("authz unavailable")
+	})
+	hErr := buildHandler(t, fakeBackedAdminExt(t, world, WithReactors(mgr), WithAuthorizer(errAuth)))
+	if rec := serveJSON(t, hErr, http.MethodGet, "/admin/reactors", nil); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /admin/reactors authz err status = %d, want 500", rec.Code)
+	}
+	if rec := serveJSON(t, hErr, http.MethodPost, "/admin/reactors/any/dlq/id-1/replay", map[string]any{}); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("POST replay authz err status = %d, want 500", rec.Code)
 	}
 }

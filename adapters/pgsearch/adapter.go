@@ -153,16 +153,15 @@ func (a *Adapter) Search(ctx context.Context, q query.SearchQuery, into any) err
 	})
 }
 
-func (a *Adapter) buildSearchSQL(ctx context.Context, tenantID, targetIndex string, q query.SearchQuery) (string, []any, error) {
+func (a *Adapter) buildSearchSQL(ctx context.Context, tenantID, targetIndex string, q query.SearchQuery) (sqlText string, args []any, err error) {
 	argN := 1
-	next := func(v any) string {
+	next := func() string {
 		p := fmt.Sprintf("$%d", argN)
 		argN++
 		return p
 	}
-	var args []any
 	addArg := func(v any) string {
-		p := next(v)
+		p := next()
 		args = append(args, v)
 		return p
 	}

@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import unittest
 from email.message import Message
+from pathlib import Path
 from urllib.error import HTTPError
+
+_SDK_ROOT = str(Path(__file__).resolve().parents[1])
+if _SDK_ROOT not in sys.path:
+    sys.path.insert(0, _SDK_ROOT)
 
 from fabriq_client import (
     Command,
@@ -329,6 +335,32 @@ class FabriqClientTests(unittest.TestCase):
         self.assertEqual(opener.requests[0][2]["last-event-id"], "s-1")
         self.assertEqual(win.last_event_id, "s-2")
         self.assertEqual(win.rows, [{"id": "w2", "name": "Pin"}])
+
+    def test_patch_and_idempotency_serialization(self) -> None:
+        cmd = Command(
+            entity="widget",
+            op="patch",
+            agg_id="w1",
+            patch={"name": "Beta"},
+            idempotency_key="idem-1",
+            actor_id="user-1",
+            causation_id="cause-1",
+            correlation_id="corr-1",
+        )
+        body = cmd.to_dict()
+        self.assertEqual(
+            body,
+            {
+                "entity": "widget",
+                "op": "patch",
+                "agg_id": "w1",
+                "patch": {"name": "Beta"},
+                "idempotency_key": "idem-1",
+                "actor_id": "user-1",
+                "causation_id": "cause-1",
+                "correlation_id": "corr-1",
+            },
+        )
 
 
 if __name__ == "__main__":

@@ -300,3 +300,29 @@ func TestPreloadDynamicEntities(t *testing.T) {
 		t.Fatalf("got %#v, want Plant A map", raw)
 	}
 }
+
+func TestRepoPreloadRows(t *testing.T) {
+	ctx := tenant.MustWithTenant(context.Background(), "acme")
+	reg := preloadRegistry(t)
+	rel := &recordingRelational{
+		records: map[string]map[string]any{
+			"site": {"s1": &preloadSite{ID: "s1", TenantID: "acme", Version: 1, Name: "North"}},
+		},
+	}
+	repo, err := query.For[preloadAsset](reg, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assets := []*preloadAsset{{ID: "a1", TenantID: "acme", Version: 1, SiteID: "s1"}}
+	loaded, err := repo.PreloadRows(ctx, assets, "LOCATED_AT")
+	if err != nil {
+		t.Fatalf("PreloadRows: %v", err)
+	}
+	site, ok := query.PreloadAs[preloadSite](loaded, "LOCATED_AT", "s1")
+	if !ok || site.Name != "North" {
+		t.Fatalf("got site=(%v, %v), want North", site, ok)
+	}
+	if len(rel.calls) != 1 || rel.calls[0].entity != "site" {
+		t.Fatalf("calls = %+v, want 1 site call", rel.calls)
+	}
+}

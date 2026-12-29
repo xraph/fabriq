@@ -104,6 +104,9 @@ func (m *memRel) List(ctx context.Context, entity string, _ query.ListQuery, int
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if entity != "asset" {
+		return nil
+	}
 	var out []*histAsset
 	for _, row := range m.rows[tid][entity] {
 		r := row
@@ -381,5 +384,51 @@ func TestBranchedRelationalQuerierCopyOnWrite(t *testing.T) {
 	var grandA3 histAsset
 	if err := bq.Get(grandCtx, "asset", "a3", &grandA3); !errors.Is(err, fabriqerr.ErrNotFound) {
 		t.Fatalf("grandchild a3 expected ErrNotFound (inherited tombstone), got (%+v, %v)", grandA3, err)
+	}
+}
+
+func TestForkTenant_RejectsExistingTenantWithData(t *testing.T) {
+	reg := testRegistry(t)
+	rel := newMemRel()
+	hs := history.NewMemoryHistoryStore()
+
+	victimCtx := tenant.MustWithTenant(context.Background(), "victim")
+	evilCtx := tenant.MustWithTenant(context.Background(), "evil")
+	rel.put("victim", "asset", histAsset{
+		ID: "v1", TenantID: "victim", Version: 1, Name: "Victim Secret", Status: "active",
+	})
+
+	bq := history.NewBranchedRelationalQuerier(rel, hs, reg)
+	if _, ferr := bq.ForkTenant(evilCtx, "victim", time.Now().UTC()); !errors.Is(ferr, fabriqerr.ErrConflict) {
+		t.Fatalf("expected ErrConflict when forking onto tenant with live data, got %v", ferr)
+	}
+
+	// History-only victim tenant (after live row is deleted) must also be rejected.
+	rel.mu.Lock()
+	delete(rel.rows, "victim")
+	rel.mu.Unlock()
+	if err := hs.Record(victimCtx, history.VersionRecord{
+		TenantID: "victim", Entity: "asset", AggID: "v1", Version: 1,
+		Op: "created", RecordedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ferr := bq.ForkTenant(evilCtx, "victim", time.Now().UTC()); !errors.Is(ferr, fabriqerr.ErrConflict) {
+		t.Fatalf("expected ErrConflict when forking onto tenant with history only, got %v", ferr)
+	}
+}
+
+func TestForkTenant_HonorsBranchAuthorizer(t *testing.T) {
+	reg := testRegistry(t)
+	rel := newMemRel()
+	hs := history.NewMemoryHistoryStore()
+	bq := history.NewBranchedRelationalQuerier(rel, hs, reg, history.WithBranchAuthorizer(history.RequireParentPrefix("__branch_")))
+
+	parentCtx := tenant.MustWithTenant(context.Background(), "acme")
+	if _, err := bq.ForkTenant(parentCtx, "other-tenant", time.Now().UTC()); fabriqerr.CodeOf(err) != fabriqerr.CodePermissionDenied {
+		t.Fatalf("expected permission_denied for unprefixed branch, got %v", err)
+	}
+	if _, err := bq.ForkTenant(parentCtx, "acme__branch_sandbox1", time.Now().UTC()); err != nil {
+		t.Fatalf("expected prefixed branch allowed, got %v", err)
 	}
 }

@@ -14,8 +14,13 @@ class Command:
     op: str
     agg_id: str | None = None
     payload: dict[str, Any] | None = None
+    patch: dict[str, Any] | None = None
     expected_version: int | None = None
     skip_type_check: bool = False
+    idempotency_key: str | None = None
+    actor_id: str | None = None
+    causation_id: str | None = None
+    correlation_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         body: dict[str, Any] = {"entity": self.entity, "op": self.op}
@@ -23,10 +28,20 @@ class Command:
             body["agg_id"] = self.agg_id
         if self.payload is not None:
             body["payload"] = self.payload
+        if self.patch is not None:
+            body["patch"] = self.patch
         if self.expected_version is not None:
             body["expected_version"] = self.expected_version
         if self.skip_type_check:
             body["skip_type_check"] = True
+        if self.idempotency_key is not None:
+            body["idempotency_key"] = self.idempotency_key
+        if self.actor_id is not None:
+            body["actor_id"] = self.actor_id
+        if self.causation_id is not None:
+            body["causation_id"] = self.causation_id
+        if self.correlation_id is not None:
+            body["correlation_id"] = self.correlation_id
         return body
 
 

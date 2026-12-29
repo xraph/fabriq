@@ -57,7 +57,7 @@ func (b *sqlBuilder) bind(v any) string {
 // translateCypher compiles a read-only query in the openCypher common subset
 // into parameterized Postgres SQL over fabriq_pg_graph_nodes and
 // fabriq_pg_graph_edges (using WITH RECURSIVE for variable-length paths).
-func translateCypher(tenantID, graph, cypher string, params map[string]any) (string, []any, error) {
+func translateCypher(tenantID, graph, cypher string, params map[string]any) (sqlText string, args []any, err error) {
 	if strings.Contains(cypher, ";") {
 		return "", nil, fmt.Errorf("fabriq: pggraph rejects multi-statement cypher")
 	}
@@ -81,13 +81,13 @@ func translateCypher(tenantID, graph, cypher string, params map[string]any) (str
 	aliasTable := map[string]string{}
 
 	if em := edgePattern.FindStringSubmatch(patternStr); em != nil {
-		left, err := parseNode(strings.TrimSpace(em[1]), "n1", params)
-		if err != nil {
-			return "", nil, err
+		left, lerr := parseNode(strings.TrimSpace(em[1]), "n1", params)
+		if lerr != nil {
+			return "", nil, lerr
 		}
-		right, err := parseNode(strings.TrimSpace(em[8]), "n2", params)
-		if err != nil {
-			return "", nil, err
+		right, rerr := parseNode(strings.TrimSpace(em[8]), "n2", params)
+		if rerr != nil {
+			return "", nil, rerr
 		}
 		leftArrow, relType, varLenTok, minRaw, maxRaw, rightArrow := em[2], em[3], em[4], em[5], em[6], em[7]
 		if !validIdent(relType) {
@@ -148,11 +148,11 @@ func translateCypher(tenantID, graph, cypher string, params map[string]any) (str
 	return assembleQuery(b, "", fromClause, conds, aliasTable, whereStr, retItems, orderStr, limitStr, params)
 }
 
-func assembleQuery(b *sqlBuilder, cte, fromClause string, conds []string, aliasTable map[string]string, whereStr string, retItems []returnItem, orderStr, limitStr string, params map[string]any) (string, []any, error) {
+func assembleQuery(b *sqlBuilder, cte, fromClause string, conds []string, aliasTable map[string]string, whereStr string, retItems []returnItem, orderStr, limitStr string, params map[string]any) (sqlText string, args []any, err error) {
 	if strings.TrimSpace(whereStr) != "" {
-		wsql, err := parseWhere(b, whereStr, aliasTable, params)
-		if err != nil {
-			return "", nil, err
+		wsql, werr := parseWhere(b, whereStr, aliasTable, params)
+		if werr != nil {
+			return "", nil, werr
 		}
 		conds = append(conds, "("+wsql+")")
 	}
@@ -167,7 +167,7 @@ func assembleQuery(b *sqlBuilder, cte, fromClause string, conds []string, aliasT
 		if outName == "" {
 			outName = ri.alias + "." + ri.prop
 		}
-		selectParts = append(selectParts, fmt.Sprintf(`%s AS "%s"`, expr, outName))
+		selectParts = append(selectParts, fmt.Sprintf(`%s AS %q`, expr, outName))
 	}
 
 	var sb strings.Builder
@@ -181,16 +181,16 @@ func assembleQuery(b *sqlBuilder, cte, fromClause string, conds []string, aliasT
 		sb.WriteString(strings.Join(conds, " AND "))
 	}
 	if strings.TrimSpace(orderStr) != "" {
-		orderSQL, err := parseOrderBy(b, orderStr, aliasTable)
-		if err != nil {
-			return "", nil, err
+		orderSQL, oerr := parseOrderBy(b, orderStr, aliasTable)
+		if oerr != nil {
+			return "", nil, oerr
 		}
 		sb.WriteString(" ORDER BY ")
 		sb.WriteString(orderSQL)
 	}
 	if limitStr != "" {
-		lim, err := strconv.Atoi(limitStr)
-		if err != nil || lim < 0 {
+		lim, lerr := strconv.Atoi(limitStr)
+		if lerr != nil || lim < 0 {
 			return "", nil, fmt.Errorf("fabriq: pggraph invalid LIMIT %q", limitStr)
 		}
 		sb.WriteString(" LIMIT ")
@@ -200,8 +200,10 @@ func assembleQuery(b *sqlBuilder, cte, fromClause string, conds []string, aliasT
 }
 
 func appendNodeConds(b *sqlBuilder, conds *[]string, n nodeSpec, tidP, graphP string) {
-	*conds = append(*conds, fmt.Sprintf("%s.tenant_id = %s", n.alias, tidP))
-	*conds = append(*conds, fmt.Sprintf("%s.graph = %s", n.alias, graphP))
+	*conds = append(*conds,
+		fmt.Sprintf("%s.tenant_id = %s", n.alias, tidP),
+		fmt.Sprintf("%s.graph = %s", n.alias, graphP),
+	)
 	if n.label != "" {
 		lp := b.bind(n.label)
 		*conds = append(*conds, fmt.Sprintf("(%s.label = %s OR %s = ANY(%s.extra_labels))", n.alias, lp, lp, n.alias))
@@ -266,22 +268,22 @@ func parseNode(raw, defaultAlias string, params map[string]any) (nodeSpec, error
 	return nodeSpec{alias: alias, label: label, props: props}, nil
 }
 
-func parseHops(varLen bool, minRaw, maxRaw string) (int, int, error) {
+func parseHops(varLen bool, minRaw, maxRaw string) (minHops, maxHops int, err error) {
 	if !varLen {
 		return 1, 1, nil
 	}
-	minHops := 1
-	maxHops := defaultMaxHops
+	minHops = 1
+	maxHops = defaultMaxHops
 	if minRaw != "" {
-		n, err := strconv.Atoi(minRaw)
-		if err != nil || n < 1 {
+		n, aerr := strconv.Atoi(minRaw)
+		if aerr != nil || n < 1 {
 			return 0, 0, fmt.Errorf("fabriq: invalid min hops %q", minRaw)
 		}
 		minHops = n
 	}
 	if maxRaw != "" {
-		n, err := strconv.Atoi(maxRaw)
-		if err != nil || n < minHops || n > defaultMaxHops {
+		n, aerr := strconv.Atoi(maxRaw)
+		if aerr != nil || n < minHops || n > defaultMaxHops {
 			return 0, 0, fmt.Errorf("fabriq: invalid max hops %q (range %d..%d)", maxRaw, minHops, defaultMaxHops)
 		}
 		maxHops = n

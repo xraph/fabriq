@@ -2,6 +2,7 @@ package fabriq
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
@@ -230,6 +231,28 @@ func (f *Fabriq) Exec(ctx context.Context, cmd command.Command) (command.Result,
 // ExecBatch implements query.Fabric.
 func (f *Fabriq) ExecBatch(ctx context.Context, cmds []command.Command) ([]command.Result, error) {
 	return f.exec.ExecBatch(ctx, cmds)
+}
+
+// Actions returns the ActionRegistry attached to the command executor, or nil.
+func (f *Fabriq) Actions() *command.ActionRegistry {
+	return f.exec.Actions()
+}
+
+// ExecAction compiles and commits a named ontology action in one transaction.
+func (f *Fabriq) ExecAction(ctx context.Context, name string, input json.RawMessage) ([]command.Result, error) {
+	return f.exec.ExecAction(ctx, name, input)
+}
+
+// Simulate dry-runs cmds inside a rolled-back tenant transaction and returns
+// the resulting diffs and events without committing state.
+func (f *Fabriq) Simulate(ctx context.Context, cmds []command.Command) (command.SimulationResult, error) {
+	return f.exec.Simulate(ctx, cmds)
+}
+
+// SimulateAction dry-runs a named ontology action inside a rolled-back tenant
+// transaction and returns the resulting diffs and events.
+func (f *Fabriq) SimulateAction(ctx context.Context, name string, input json.RawMessage) (command.SimulationResult, error) {
+	return f.exec.SimulateAction(ctx, name, input)
 }
 
 // Relational implements query.Fabric.

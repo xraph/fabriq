@@ -80,11 +80,7 @@ func runAppOptions() []cli.RunAppOption {
 		// app.Start() every store first, so disable it and ship ours.
 		cli.WithDisableMigrationCommands(),
 		cli.WithExtraCommands(
-<<<<<<< HEAD
-			migrateCommand(), devCommand(), inspectCommand(), rebuildCommand(), reconcileCommand(), tenantCommand(), analyticsCommand(),
-=======
-			migrateCommand(), inspectCommand(), rebuildCommand(), reconcileCommand(), tenantCommand(), analyticsCommand(), schemaCommand(),
->>>>>>> feat/s2-schema-codegen
+			migrateCommand(), devCommand(), inspectCommand(), rebuildCommand(), reconcileCommand(), tenantCommand(), analyticsCommand(), schemaCommand(),
 		),
 	}
 }

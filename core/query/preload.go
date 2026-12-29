@@ -162,6 +162,12 @@ func (r *Repo[T]) Preload(ctx context.Context, reg *registry.Registry, rows []*T
 	return Preload(ctx, reg, r.rel, r.entity, rows, rels...)
 }
 
+// PreloadRows hydrates declared EdgeSpec relations for rows using the registry
+// bound when this Repo was constructed via For[T].
+func (r *Repo[T]) PreloadRows(ctx context.Context, rows []*T, rels ...string) (*Preloaded, error) {
+	return Preload(ctx, r.reg, r.rel, r.entity, rows, rels...)
+}
+
 func selectEdges(ent *registry.Entity, rels []string) ([]registry.EdgeSpec, error) {
 	if len(rels) == 0 {
 		out := make([]registry.EdgeSpec, len(ent.Spec.Edges))
