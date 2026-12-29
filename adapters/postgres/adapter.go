@@ -38,6 +38,7 @@ import (
 	"github.com/xraph/grove/driver"
 	"github.com/xraph/grove/drivers/pgdriver"
 
+	"github.com/xraph/fabriq/core/command"
 	"github.com/xraph/fabriq/core/fabriqerr"
 	"github.com/xraph/fabriq/core/pathctx"
 	"github.com/xraph/fabriq/core/query"
@@ -242,6 +243,12 @@ func (a *Adapter) ReactorStore() *ReactorStore { return a.reactors }
 
 // Coalescer returns the adapter's adaptive pg_notify coalescer for outbox wakeups.
 func (a *Adapter) Coalescer() *NotifyCoalescer { return a.coalescer }
+
+// NotifyPostCommitHook returns a command.PostCommitHook backed by the
+// adapter's adaptive pg_notify coalescer.
+func (a *Adapter) NotifyPostCommitHook() command.PostCommitHook {
+	return a.coalescer.PostCommitHook()
+}
 
 // TenantTxRaw opens a tenant-stamped transaction for NON-command components
 // (e.g. the CAS index) that need raw SQL under app.tenant_id + app.scope_id.

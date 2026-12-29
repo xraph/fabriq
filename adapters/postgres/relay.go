@@ -245,14 +245,14 @@ func (r *Relay) Run(ctx context.Context) error {
 		// Drain until empty: a full batch means more may be waiting.
 		for {
 			n, err := r.drainOnceWithReason(ctx, reason)
+			if r.onPublish != nil && n > 0 {
+				r.onPublish(n)
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				return err
-			}
-			if r.onPublish != nil && n > 0 {
-				r.onPublish(n)
 			}
 			if n < r.batch {
 				break
@@ -280,13 +280,13 @@ func (r *Relay) DrainAll(ctx context.Context) (int, error) {
 	total := 0
 	for {
 		n, err := r.drainOnce(ctx)
-		if err != nil {
-			return total, err
-		}
 		if r.onPublish != nil && n > 0 {
 			r.onPublish(n)
 		}
 		total += n
+		if err != nil {
+			return total, err
+		}
 		if n < r.batch {
 			return total, nil
 		}

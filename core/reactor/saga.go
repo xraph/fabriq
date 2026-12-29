@@ -107,6 +107,8 @@ func CommandStep(name string, exec CommandExecutor, doCmd command.Command, compe
 	return SagaStep{
 		Name: name,
 		Do: func(ctx context.Context) error {
+			hasResult = false
+			result = command.Result{}
 			if exec == nil {
 				return fabriqerr.New(fabriqerr.CodeInvalidInput, "command step requires an executor")
 			}
