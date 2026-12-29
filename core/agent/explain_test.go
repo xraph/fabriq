@@ -350,3 +350,180 @@ func TestRecall_ExplainChannelLatenciesAndSkipped(t *testing.T) {
 		t.Fatalf("expected vector channel marked Skipped when embedder is nil: %+v", byChan["vector"])
 	}
 }
+
+func TestRecall_ExplainSearchSkippedWhenNoSearchableEntity(t *testing.T) {
+	reg := graphRegistry(t) // neither gasset nor gsite declares Search.Index
+	w := fabriqtest.NewWorld(reg)
+	ff := newFakeFabric(t, w)
+	tk, err := NewToolkit(ff, reg, stubEmbedder{dims: 3, vec: []float32{1, 0, 0}}, Config{VectorDims: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := testCtx(t)
+
+	pack, err := tk.Recall(ctx, RecallRequest{Query: "pump", Budget: 1000, Entities: []string{"gasset"}, Explain: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byChan := map[string]ChannelLatency{}
+	for _, ch := range pack.Explanation.Channels {
+		byChan[ch.Channel] = ch
+	}
+	if !byChan["search"].Skipped {
+		t.Fatalf("expected search channel marked Skipped when no requested entity is searchable: %+v", byChan["search"])
+	}
+}
+
+func TestRecall_ExplainThreeChannelFusion(t *testing.T) {
+	reg := registry.New()
+	reg.MustRegister(registry.EntitySpec{
+		Name:      "gsite",
+		Kind:      registry.KindAggregate,
+		Model:     (*gSite)(nil),
+		GraphNode: "GSite",
+		Search:    registry.SearchSpec{Index: "gsites", Fields: []string{"name"}},
+	})
+	reg.MustRegister(registry.EntitySpec{
+		Name:      "gasset",
+		Kind:      registry.KindAggregate,
+		Model:     (*gAsset)(nil),
+		GraphNode: "GAsset",
+		Search:    registry.SearchSpec{Index: "gassets", Fields: []string{"name"}},
+		Edges:     []registry.EdgeSpec{{Field: "site_id", Rel: "LOCATED_AT", Target: "gsite"}},
+	})
+	if err := reg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	w := fabriqtest.NewWorld(reg)
+	ff := newFakeFabric(t, w)
+	tk, err := NewToolkit(ff, reg, stubEmbedder{dims: 3, vec: []float32{1, 0, 0}}, Config{VectorDims: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := testCtx(t)
+
+	site, err := ff.Exec(ctx, command.Command{Entity: "gsite", Op: command.OpCreate, AggID: "s1", Payload: &gSite{Name: "Alpha Plant"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset, err := ff.Exec(ctx, command.Command{Entity: "gasset", Op: command.OpCreate, AggID: "a1", Payload: &gAsset{Name: "Alpha Pump", SiteID: site.AggID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Vector hits both a1 and s1.
+	if err = w.Vector.Upsert(ctx, "gasset", asset.AggID, []float32{1, 0, 0}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Vector.Upsert(ctx, "gsite", site.AggID, []float32{1, 0, 0}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Search hits s1.
+	if err = w.Search.ApplyMutations(ctx, "gsites", []projection.Mutation{
+		projection.DocIndex{Index: "gsites", ID: site.AggID, Version: 1, Doc: map[string]any{
+			registry.ColumnID:     site.AggID,
+			registry.ColumnTenant: "acme",
+			"name":                "Alpha Plant",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Graph expands a1 -> s1.
+	w.Graph.Cann(expansionCypher("GAsset", "LOCATED_AT", "GSite", 1, false), []string{site.AggID})
+
+	pack, err := tk.Recall(ctx, RecallRequest{Query: "alpha", Budget: 100000, Entities: []string{"gasset", "gsite"}, Explain: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var siteItem *ContextItem
+	for i := range pack.Items {
+		if pack.Items[i].Entity == "gsite" && pack.Items[i].ID == site.AggID {
+			siteItem = &pack.Items[i]
+			break
+		}
+	}
+	if siteItem == nil || siteItem.Explain == nil {
+		t.Fatalf("expected gsite s1 with Explain, got %+v", pack.Items)
+	}
+	if len(siteItem.Explain.Channels) != 3 {
+		t.Fatalf("expected 3 channel contributions (graph, search, vector), got %+v", siteItem.Explain.Channels)
+	}
+	sum := 0.0
+	seen := map[string]bool{}
+	for _, cs := range siteItem.Explain.Channels {
+		sum += cs.Contribution
+		seen[cs.Channel] = true
+	}
+	for _, want := range []string{"graph", "search", "vector"} {
+		if !seen[want] {
+			t.Fatalf("missing %q channel in %+v", want, siteItem.Explain.Channels)
+		}
+	}
+	if math.Abs(sum-siteItem.Score) > 1e-12 {
+		t.Fatalf("sum %v != score %v", sum, siteItem.Score)
+	}
+}
+
+func TestRecall_ExplainReverseGraphProvenance(t *testing.T) {
+	reg := graphRegistry(t)
+	w := fabriqtest.NewWorld(reg)
+	ff := newFakeFabric(t, w)
+	tk, err := NewToolkit(ff, reg, stubEmbedder{dims: 3, vec: []float32{1, 0, 0}}, Config{VectorDims: 3, GraphReverse: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := testCtx(t)
+
+	site, err := ff.Exec(ctx, command.Command{Entity: "gsite", Op: command.OpCreate, Payload: &gSite{Name: "S"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset, err := ff.Exec(ctx, command.Command{Entity: "gasset", Op: command.OpCreate, Payload: &gAsset{Name: "A", SiteID: site.AggID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Vector.Upsert(ctx, "gsite", site.AggID, []float32{1, 0, 0}, nil); err != nil {
+		t.Fatal(err)
+	}
+	w.Graph.Cann(expansionCypher("GSite", "LOCATED_AT", "GAsset", 1, true), []string{asset.AggID})
+
+	pack, err := tk.Recall(ctx, RecallRequest{Query: "x", Budget: 100000, Entities: []string{"gsite"}, Explain: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var assetItem *ContextItem
+	for i := range pack.Items {
+		if pack.Items[i].Entity == "gasset" && pack.Items[i].ID == asset.AggID {
+			assetItem = &pack.Items[i]
+			break
+		}
+	}
+	if assetItem == nil || assetItem.Explain == nil || len(assetItem.Explain.GraphPaths) != 1 {
+		t.Fatalf("expected gasset with 1 reverse graph path, got %+v", assetItem)
+	}
+	gp := assetItem.Explain.GraphPaths[0]
+	if gp.Direction != "in" || gp.Rel != "LOCATED_AT" || gp.Hops != 1 || gp.SeedEntity != "gsite" || gp.SeedID != site.AggID {
+		t.Fatalf("unexpected reverse graph provenance: %+v", gp)
+	}
+}
+
+func TestRecall_ExplainLenientChannelError(t *testing.T) {
+	reg := testRegistry(t)
+	ff := newFakeFabric(t, fabriqtest.NewWorld(reg))
+	tk, err := NewToolkit(ff, reg, errEmbedder{dims: 3}, Config{Strict: false, VectorDims: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := testCtx(t)
+
+	pack, err := tk.Recall(ctx, RecallRequest{Query: "x", Budget: 500, Entities: []string{"doc"}, Explain: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byChan := map[string]ChannelLatency{}
+	for _, ch := range pack.Explanation.Channels {
+		byChan[ch.Channel] = ch
+	}
+	if byChan["vector"].Error == "" || byChan["vector"].Skipped {
+		t.Fatalf("expected vector Error non-empty and Skipped=false: %+v", byChan["vector"])
+	}
+}
