@@ -148,6 +148,8 @@ func SearchApplier(reg *registry.Registry) Applier {
 		doc[registry.ColumnTenant] = env.TenantID
 		if env.ScopeID != "" {
 			doc[registry.ColumnScope] = env.ScopeID
+		} else if s := stringProp(props, registry.ColumnScope); s != "" {
+			doc[registry.ColumnScope] = s
 		}
 		doc[registry.ColumnVersion] = env.Version
 

@@ -64,6 +64,18 @@ func TestMigration0037PgNativePlanes_UpAndDown(t *testing.T) {
 			t.Errorf("Up DDL missing %q", want)
 		}
 	}
+	for _, tbl := range []string{"fabriq_pg_search_docs", "fabriq_pg_graph_nodes"} {
+		foundPolicy := false
+		for _, stmt := range upExec.stmts {
+			if strings.Contains(stmt, "CREATE POLICY tenant_isolation ON "+tbl) && strings.Contains(stmt, "app.scope_id") {
+				foundPolicy = true
+				break
+			}
+		}
+		if !foundPolicy {
+			t.Errorf("table %s missing scope-aware RLS policy referencing app.scope_id", tbl)
+		}
+	}
 
 	downExec := &recordingExecutor{}
 	if err := migration0037PgNativePlanes.Down(context.Background(), downExec); err != nil {

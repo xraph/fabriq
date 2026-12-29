@@ -442,3 +442,246 @@ func TestManager_RoutesByReactorName(t *testing.T) {
 		t.Fatalf("missing reactor err = %v, want ErrNotFound", err)
 	}
 }
+
+type failingDLQStore struct {
+	*reactor.MemoryDLQStore
+	parkErr error
+}
+
+func (s *failingDLQStore) Park(ctx context.Context, entry reactor.DLQEntry) error {
+	if s.parkErr != nil {
+		return s.parkErr
+	}
+	return s.MemoryDLQStore.Park(ctx, entry)
+}
+
+func TestSaga_CommandStepResetsResultOnRetry(t *testing.T) {
+	exec := &fakeCmdExecutor{failAt: 1, failErr: errors.New("step 2 failed")}
+	step1 := reactor.CommandStep("create-order", exec,
+		command.Command{Entity: "order", Op: command.OpCreate},
+		func(res command.Result) *command.Command {
+			return &command.Command{Entity: "order", Op: command.OpDelete, AggID: res.AggID}
+		},
+	)
+	step2 := reactor.CommandStep("reserve-stock", exec,
+		command.Command{Entity: "stock", Op: command.OpUpdate, AggID: "S1"},
+		nil,
+	)
+
+	s := reactor.Saga{Name: "order-retry", Steps: []reactor.SagaStep{step1, step2}}
+	// Attempt 1: step 1 succeeds (create-order), step 2 fails, step 1 compensates (delete).
+	if err := s.Execute(context.Background()); err == nil {
+		t.Fatal("expected attempt 1 failure")
+	}
+	if len(exec.cmds) != 2 {
+		t.Fatalf("attempt 1 commands = %d, want 2", len(exec.cmds))
+	}
+
+	// Attempt 2: step 1 itself fails. It must NOT retain or compensate attempt 1's result.
+	exec.failAt = exec.attempts
+	exec.failErr = errors.New("step 1 failed on retry")
+	if err := s.Execute(context.Background()); err == nil {
+		t.Fatal("expected attempt 2 failure")
+	}
+	if len(exec.cmds) != 2 {
+		t.Fatalf("attempt 2 executed extra command (stale compensation?): %+v", exec.cmds)
+	}
+
+	// Also verify if step 1 is invoked directly for Compensate after a failed Do.
+	if err := step1.Compensate(context.Background()); err != nil {
+		t.Fatalf("Compensate after failed Do returned error: %v", err)
+	}
+	if len(exec.cmds) != 2 {
+		t.Fatalf("Compensate after failed Do executed stale command: %+v", exec.cmds)
+	}
+}
+
+func TestRegistry_RegisterGetListAndDuplicate(t *testing.T) {
+	reg := reactor.NewRegistry()
+	h := func(context.Context, event.Envelope) error { return nil }
+	if err := reg.Register(reactor.Spec{Name: "zeta", Handle: h}); err != nil {
+		t.Fatalf("Register zeta: %v", err)
+	}
+	if err := reg.Register(reactor.Spec{Name: "alpha", Handle: h}); err != nil {
+		t.Fatalf("Register alpha: %v", err)
+	}
+	if err := reg.Register(reactor.Spec{Name: "alpha", Handle: h}); err == nil {
+		t.Fatal("expected duplicate registration error")
+	}
+	if _, ok := reg.Get("alpha"); !ok {
+		t.Fatal("expected alpha in registry")
+	}
+	if _, ok := reg.Get("missing"); ok {
+		t.Fatal("did not expect missing in registry")
+	}
+	list := reg.List()
+	if len(list) != 2 || list[0].Name != "alpha" || list[1].Name != "zeta" {
+		t.Fatalf("unexpected sorted list: %+v", list)
+	}
+}
+
+func TestManager_RunAllRunsConcurrentlyAndStopsOnCancel(t *testing.T) {
+	src1 := &fakeSource{events: []queuedEvent{{streamID: "1-0", env: makeEnv("acme", "order", "O1", "order.created")}}}
+	src2 := &fakeSource{events: []queuedEvent{{streamID: "1-0", env: makeEnv("acme", "order", "O2", "order.created")}}}
+	var seen atomic.Int32
+	r1, err := reactor.NewRunner(reactor.Spec{
+		Name:   "one",
+		Handle: func(context.Context, event.Envelope) error { seen.Add(1); return nil },
+	}, src1, reactor.NewMemoryReceiptStore(), reactor.NewMemoryDLQStore())
+	if err != nil {
+		t.Fatalf("NewRunner r1: %v", err)
+	}
+	r2, err := reactor.NewRunner(reactor.Spec{
+		Name:   "two",
+		Handle: func(context.Context, event.Envelope) error { seen.Add(1); return nil },
+	}, src2, reactor.NewMemoryReceiptStore(), reactor.NewMemoryDLQStore())
+	if err != nil {
+		t.Fatalf("NewRunner r2: %v", err)
+	}
+
+	m := reactor.NewManager()
+	if err := m.Register(r1); err != nil {
+		t.Fatalf("Register r1: %v", err)
+	}
+	if err := m.Register(r2); err != nil {
+		t.Fatalf("Register r2: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- m.RunAll(ctx, "worker-1") }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && seen.Load() < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case runErr := <-done:
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("RunAll err = %v, want context.Canceled", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunAll did not exit after cancel")
+	}
+	if seen.Load() != 2 {
+		t.Fatalf("seen = %d, want 2", seen.Load())
+	}
+}
+
+func TestRunner_HandleEdgeCases(t *testing.T) {
+	t.Run("empty tenant parks immediately with attempts 1", func(t *testing.T) {
+		dlq := reactor.NewMemoryDLQStore()
+		r, err := reactor.NewRunner(reactor.Spec{
+			Name:   "tenant-guard",
+			Handle: func(context.Context, event.Envelope) error { t.Fatal("handler must not run"); return nil },
+		}, &fakeSource{}, reactor.NewMemoryReceiptStore(), dlq)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		bad := makeEnv("", "order", "O1", "order.created")
+		if err := r.Handle(context.Background(), "1-0", bad); err != nil {
+			t.Fatalf("Handle bad tenant should park non-blocking: %v", err)
+		}
+		entries, err := dlq.List(context.Background(), reactor.DLQFilter{Reactor: "tenant-guard"})
+		if err != nil || len(entries) != 1 || entries[0].Attempts != 1 {
+			t.Fatalf("unexpected DLQ entries: %+v err=%v", entries, err)
+		}
+	})
+
+	t.Run("context cancel during retry sleep does not park", func(t *testing.T) {
+		dlq := reactor.NewMemoryDLQStore()
+		ctx, cancel := context.WithCancel(context.Background())
+		r, err := reactor.NewRunner(reactor.Spec{
+			Name:   "cancel-sleep",
+			Retry:  reactor.RetryPolicy{MaxAttempts: 3, InitialBackoff: time.Second, MaxBackoff: time.Second, Multiplier: 1},
+			Handle: func(context.Context, event.Envelope) error { return errors.New("temp error") },
+		}, &fakeSource{}, reactor.NewMemoryReceiptStore(), dlq, reactor.WithSleep(func(c context.Context, _ time.Duration) error {
+			cancel()
+			return c.Err()
+		}))
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		if err := r.Handle(ctx, "2-0", makeEnv("acme", "order", "O2", "order.created")); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Handle err = %v, want context.Canceled", err)
+		}
+		entries, err := dlq.List(context.Background(), reactor.DLQFilter{Reactor: "cancel-sleep"})
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("expected no DLQ entries on cancel, got %+v err=%v", entries, err)
+		}
+	})
+
+	t.Run("DLQ park error propagates", func(t *testing.T) {
+		parkBoom := errors.New("dlq unavailable")
+		dlq := &failingDLQStore{MemoryDLQStore: reactor.NewMemoryDLQStore(), parkErr: parkBoom}
+		r, err := reactor.NewRunner(reactor.Spec{
+			Name:   "park-fail",
+			Retry:  reactor.RetryPolicy{MaxAttempts: 1},
+			Handle: func(context.Context, event.Envelope) error { return errors.New("handler boom") },
+		}, &fakeSource{}, reactor.NewMemoryReceiptStore(), dlq)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		if err := r.Handle(context.Background(), "3-0", makeEnv("acme", "order", "O3", "order.created")); !errors.Is(err, parkBoom) {
+			t.Fatalf("Handle err = %v, want %v", err, parkBoom)
+		}
+	})
+
+	t.Run("replay keeps pending on handler error and skips handler if receipt exists", func(t *testing.T) {
+		receipts := reactor.NewMemoryReceiptStore()
+		dlq := reactor.NewMemoryDLQStore()
+		var fail atomic.Bool
+		fail.Store(true)
+		var calls atomic.Int32
+		r, err := reactor.NewRunner(reactor.Spec{
+			Name:  "replay-recovery",
+			Retry: reactor.RetryPolicy{MaxAttempts: 1},
+			Handle: func(context.Context, event.Envelope) error {
+				calls.Add(1)
+				if fail.Load() {
+					return errors.New("still broken")
+				}
+				return nil
+			},
+		}, &fakeSource{}, receipts, dlq)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		env := makeEnv("acme", "order", "O4", "order.created")
+		if err := r.Handle(context.Background(), "4-0", env); err != nil {
+			t.Fatalf("Handle: %v", err)
+		}
+		entries, err := r.ListDLQ(context.Background(), reactor.DLQFilter{TenantID: "acme"})
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("ListDLQ: %+v err=%v", entries, err)
+		}
+		dlqID := entries[0].ID
+
+		// Still failing: ReplayDLQ returns error and leaves entry pending.
+		if _, err := r.ReplayDLQ(context.Background(), "acme", dlqID); err == nil {
+			t.Fatal("expected ReplayDLQ error while handler fails")
+		}
+		got, err := dlq.Get(context.Background(), "replay-recovery", "acme", dlqID)
+		if err != nil || got.Status != reactor.DLQStatusPending {
+			t.Fatalf("entry should remain pending, got %+v err=%v", got, err)
+		}
+
+		// Crash-recovery: receipt already recorded before MarkReplayed succeeded.
+		fail.Store(false)
+		if err := receipts.RecordReceipt(context.Background(), "replay-recovery", env.ID, "acme", time.Now().UTC()); err != nil {
+			t.Fatalf("RecordReceipt: %v", err)
+		}
+		before := calls.Load()
+		replayed, err := r.ReplayDLQ(context.Background(), "acme", dlqID)
+		if err != nil {
+			t.Fatalf("ReplayDLQ recovery: %v", err)
+		}
+		if replayed.Status != reactor.DLQStatusReplayed {
+			t.Fatalf("expected replayed status, got %q", replayed.Status)
+		}
+		if calls.Load() != before {
+			t.Fatalf("handler ran despite existing receipt: before=%d after=%d", before, calls.Load())
+		}
+	})
+}

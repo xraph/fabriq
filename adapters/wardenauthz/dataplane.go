@@ -243,6 +243,9 @@ func (d *DataPlane) AuthorizeRead(ctx context.Context, entity string) (policy.De
 	if expl.Err != "" {
 		return policy.Decision{DenyAll: true}, fmt.Errorf("wardenauthz: explain failed: %s", expl.Err)
 	}
+	if expl.ABAC.State == warden.LaneDeny {
+		return policy.Decision{DenyAll: true}, nil
+	}
 
 	unrestrictedAllow := expl.RBAC.State == warden.LaneAllow
 	namespaces := warden.AncestorNamespaces(warden.NamespaceFromContext(wCtx))
@@ -324,6 +327,9 @@ func (d *DataPlane) AuthorizeWrite(ctx context.Context, cmd command.Command) err
 	}
 
 	action := d.writeAction(cmd.Op)
+	if !d.subjectHasAttrFilters(subj) {
+		return fabriqerr.New(fabriqerr.CodePermissionDenied, "missing required subject attribute", fabriqerr.WithEntity(cmd.Entity, cmd.AggID), fabriqerr.WithOp(action))
+	}
 	attrs, aerr := d.writeAttrs(ctx, cmd)
 	if aerr != nil {
 		return aerr
@@ -568,11 +574,35 @@ func (d *DataPlane) collectAllowedIDs(ctx context.Context, tenantID string, name
 	return out, nil
 }
 
+func lookupSubjectAttr(subj warden.Subject, key string) (val any, list []any, isList, ok bool) {
+	v, exists := subj.Attributes[key]
+	if !exists || v == nil {
+		return nil, nil, false, false
+	}
+	items, sliceOK := sliceValues(v)
+	if sliceOK {
+		if len(items) == 0 {
+			return nil, nil, true, false
+		}
+		return v, items, true, true
+	}
+	return v, nil, false, true
+}
+
+func (d *DataPlane) subjectHasAttrFilters(subj warden.Subject) bool {
+	for _, af := range d.attrFilters {
+		if _, _, _, ok := lookupSubjectAttr(subj, af.subjectAttr); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *DataPlane) subjectAndScopeFilters(ctx context.Context, entity string, subj warden.Subject) (query.Where, bool) {
 	var out query.Where
 	for _, af := range d.attrFilters {
-		val, ok := subj.Attributes[af.subjectAttr]
-		if !ok || val == nil {
+		val, _, _, ok := lookupSubjectAttr(subj, af.subjectAttr)
+		if !ok {
 			return nil, false
 		}
 		cond, ok := attributeFilterCond(af.column, val)
@@ -606,8 +636,8 @@ func valueMatchesAttr(want, actual any) bool {
 
 func (d *DataPlane) payloadMatchesAttrFilters(subj warden.Subject, attrs map[string]any) bool {
 	for _, af := range d.attrFilters {
-		want, ok := subj.Attributes[af.subjectAttr]
-		if !ok || want == nil {
+		want, _, _, ok := lookupSubjectAttr(subj, af.subjectAttr)
+		if !ok {
 			return false
 		}
 		actual, ok := attrs[af.column]

@@ -13,15 +13,15 @@ var (
 	identPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 
 	// Matches clauses in the openCypher common subset:
-	//   MATCH <pattern> [WHERE <expr>] RETURN <items> [ORDER BY <items>] [LIMIT <n>]
-	clausePattern = regexp.MustCompile(`(?is)^\s*MATCH\s+(.+?)(?:\s+WHERE\s+(.+?))?\s+RETURN\s+(.+?)(?:\s+ORDER\s+BY\s+(.+?))?(?:\s+LIMIT\s+(\d+))?\s*$`)
+	//   MATCH <pattern> [WHERE <expr>] RETURN [DISTINCT] <items> [ORDER BY <items>] [LIMIT <n>]
+	clausePattern = regexp.MustCompile(`(?is)^\s*MATCH\s+(.+?)(?:\s+WHERE\s+(.+?))?\s+RETURN\s+(DISTINCT\s+)?(.+?)(?:\s+ORDER\s+BY\s+(.+?))?(?:\s+LIMIT\s+(\d+))?\s*$`)
 
 	// Node pattern: ([alias][:Label] [{k: $p, ...}])
 	nodePattern = regexp.MustCompile(`^\(\s*([A-Za-z_][A-Za-z0-9_]*)?\s*(?::([A-Za-z_][A-Za-z0-9_]*))?\s*(?:\{([^}]*)\})?\s*\)$`)
 
-	// Edge pattern with optional direction and variable length:
-	//   -[:REL*1..3]->   or   <-[:REL]-
-	edgePattern = regexp.MustCompile(`(?s)^(.+?)\s*(<-|-)\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*:([A-Za-z_][A-Za-z0-9_]*)(\*(\d+)?(?:\.\.(\d+)?)?)?\s*\]\s*(->|-)\s*(.+)$`)
+	// Edge pattern with optional direction, optional rel type, and optional variable length:
+	//   -[:REL*1..3]->   or   <-[:REL]-   or   -[:REL]-   or   -[r]-   or   -[*1..2]-
+	edgePattern = regexp.MustCompile(`(?s)^(.+?)\s*(<-|-)\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*(?::([A-Za-z_][A-Za-z0-9_]*))?(\*(\d+)?(?:\.\.(\d+)?)?)?\s*\]\s*(->|-)\s*(.+)$`)
 
 	whereAtomPattern = regexp.MustCompile(`(?i)^\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*(IS\s+NOT\s+NULL|IS\s+NULL|<>|!=|>=|<=|=|>|<)\s*(.*)?\s*$`)
 )
@@ -65,11 +65,12 @@ func translateCypher(tenantID, graph, cypher string, params map[string]any) (sql
 	if m == nil {
 		return "", nil, fmt.Errorf("fabriq: pggraph unsupported cypher shape: %q", cypher)
 	}
-	patternStr, whereStr, returnStr, orderStr, limitStr := m[1], m[2], m[3], m[4], m[5]
+	patternStr, whereStr, distinctStr, returnStr, orderStr, limitStr := m[1], m[2], m[3], m[4], m[5], m[6]
+	distinct := strings.TrimSpace(distinctStr) != ""
 
-	retItems, err := parseReturnItems(returnStr)
-	if err != nil {
-		return "", nil, err
+	retItems, rerr := parseReturnItems(returnStr)
+	if rerr != nil {
+		return "", nil, rerr
 	}
 
 	b := &sqlBuilder{}
@@ -90,12 +91,13 @@ func translateCypher(tenantID, graph, cypher string, params map[string]any) (sql
 			return "", nil, rerr
 		}
 		leftArrow, relType, varLenTok, minRaw, maxRaw, rightArrow := em[2], em[3], em[4], em[5], em[6], em[7]
-		if !validIdent(relType) {
+		if relType != "" && !validIdent(relType) {
 			return "", nil, fmt.Errorf("fabriq: invalid relationship type %q", relType)
 		}
 		reverse := leftArrow == "<-" && rightArrow == "-"
+		undirected := leftArrow == "-" && rightArrow == "-"
 		varLen := varLenTok != ""
-		minHops, maxHops, herr := parseHops(varLen, minRaw, maxRaw)
+		minHops, maxHops, herr := parseHops(varLenTok, minRaw, maxRaw)
 		if herr != nil {
 			return "", nil, herr
 		}
@@ -103,26 +105,43 @@ func translateCypher(tenantID, graph, cypher string, params map[string]any) (sql
 		aliasTable[left.alias] = left.alias
 		aliasTable[right.alias] = right.alias
 
-		relP := b.bind(relType)
+		relFilter := ""
+		if relType != "" {
+			relFilter = fmt.Sprintf(" AND e.rel_type = %s", b.bind(relType))
+		}
 		if !varLen {
-			joinCond := fmt.Sprintf("e.from_id = %s.node_id AND e.to_id = %s.node_id", left.alias, right.alias)
-			if reverse {
+			var joinCond string
+			switch {
+			case undirected:
+				joinCond = fmt.Sprintf("((e.from_id = %s.node_id AND e.to_id = %s.node_id) OR (e.to_id = %s.node_id AND e.from_id = %s.node_id))",
+					left.alias, right.alias, left.alias, right.alias)
+			case reverse:
 				joinCond = fmt.Sprintf("e.to_id = %s.node_id AND e.from_id = %s.node_id", left.alias, right.alias)
+			default:
+				joinCond = fmt.Sprintf("e.from_id = %s.node_id AND e.to_id = %s.node_id", left.alias, right.alias)
 			}
 			fmt.Fprintf(&sb,
-				"FROM fabriq_pg_graph_nodes %s JOIN fabriq_pg_graph_edges e ON e.tenant_id = %s AND e.graph = %s AND e.rel_type = %s JOIN fabriq_pg_graph_nodes %s ON %s.tenant_id = %s AND %s.graph = %s AND %s",
-				left.alias, tidP, graphP, relP, right.alias, right.alias, tidP, right.alias, graphP, joinCond,
+				"FROM fabriq_pg_graph_nodes %s JOIN fabriq_pg_graph_edges e ON e.tenant_id = %s AND e.graph = %s%s JOIN fabriq_pg_graph_nodes %s ON %s.tenant_id = %s AND %s.graph = %s AND %s",
+				left.alias, tidP, graphP, relFilter, right.alias, right.alias, tidP, right.alias, graphP, joinCond,
 			)
 		} else {
-			fromCol, toCol := "e.from_id", "e.to_id"
-			if reverse {
-				fromCol, toCol = "e.to_id", "e.from_id"
+			var cte string
+			if undirected {
+				cte = fmt.Sprintf(
+					"WITH RECURSIVE bi_edges(from_id, to_id) AS (SELECT e.from_id, e.to_id FROM fabriq_pg_graph_edges e WHERE e.tenant_id = %s AND e.graph = %s%s UNION ALL SELECT e.to_id, e.from_id FROM fabriq_pg_graph_edges e WHERE e.tenant_id = %s AND e.graph = %s%s), walk(start_id, end_id, depth, path) AS (SELECT e.from_id, e.to_id, 1, ARRAY[e.from_id, e.to_id] FROM bi_edges e UNION ALL SELECT walk.start_id, e.to_id, walk.depth + 1, walk.path || e.to_id FROM walk JOIN bi_edges e ON e.from_id = walk.end_id WHERE walk.depth < %s AND NOT (e.to_id = ANY(walk.path))) ",
+					tidP, graphP, relFilter, tidP, graphP, relFilter, b.bind(maxHops),
+				)
+			} else {
+				fromCol, toCol := "e.from_id", "e.to_id"
+				if reverse {
+					fromCol, toCol = "e.to_id", "e.from_id"
+				}
+				cte = fmt.Sprintf(
+					"WITH RECURSIVE walk(start_id, end_id, depth, path) AS (SELECT %s, %s, 1, ARRAY[%s, %s] FROM fabriq_pg_graph_edges e WHERE e.tenant_id = %s AND e.graph = %s%s UNION ALL SELECT walk.start_id, %s, walk.depth + 1, walk.path || %s FROM walk JOIN fabriq_pg_graph_edges e ON e.tenant_id = %s AND e.graph = %s%s AND %s = walk.end_id WHERE walk.depth < %s AND NOT (%s = ANY(walk.path))) ",
+					fromCol, toCol, fromCol, toCol, tidP, graphP, relFilter,
+					toCol, toCol, tidP, graphP, relFilter, fromCol, b.bind(maxHops), toCol,
+				)
 			}
-			cte := fmt.Sprintf(
-				"WITH RECURSIVE walk(start_id, end_id, depth, path) AS (SELECT %s, %s, 1, ARRAY[%s, %s] FROM fabriq_pg_graph_edges e WHERE e.tenant_id = %s AND e.graph = %s AND e.rel_type = %s UNION ALL SELECT walk.start_id, %s, walk.depth + 1, walk.path || %s FROM walk JOIN fabriq_pg_graph_edges e ON e.tenant_id = %s AND e.graph = %s AND e.rel_type = %s AND %s = walk.end_id WHERE walk.depth < %s AND NOT (%s = ANY(walk.path))) ",
-				fromCol, toCol, fromCol, toCol, tidP, graphP, relP,
-				toCol, toCol, tidP, graphP, relP, fromCol, b.bind(maxHops), toCol,
-			)
 			fromClause := fmt.Sprintf(
 				"FROM walk JOIN fabriq_pg_graph_nodes %s ON %s.tenant_id = %s AND %s.graph = %s AND %s.node_id = walk.start_id JOIN fabriq_pg_graph_nodes %s ON %s.tenant_id = %s AND %s.graph = %s AND %s.node_id = walk.end_id",
 				left.alias, left.alias, tidP, left.alias, graphP, left.alias,
@@ -131,24 +150,24 @@ func translateCypher(tenantID, graph, cypher string, params map[string]any) (sql
 			conds = append(conds, fmt.Sprintf("walk.depth >= %s", b.bind(minHops)))
 			appendNodeConds(b, &conds, left, tidP, graphP)
 			appendNodeConds(b, &conds, right, tidP, graphP)
-			return assembleQuery(b, cte, fromClause, conds, aliasTable, whereStr, retItems, orderStr, limitStr, params)
+			return assembleQuery(b, cte, fromClause, conds, aliasTable, whereStr, distinct, retItems, orderStr, limitStr, params)
 		}
 		appendNodeConds(b, &conds, left, tidP, graphP)
 		appendNodeConds(b, &conds, right, tidP, graphP)
-		return assembleQuery(b, "", sb.String(), conds, aliasTable, whereStr, retItems, orderStr, limitStr, params)
+		return assembleQuery(b, "", sb.String(), conds, aliasTable, whereStr, distinct, retItems, orderStr, limitStr, params)
 	}
 
-	single, err := parseNode(strings.TrimSpace(patternStr), "n1", params)
-	if err != nil {
-		return "", nil, err
+	single, serr := parseNode(strings.TrimSpace(patternStr), "n1", params)
+	if serr != nil {
+		return "", nil, serr
 	}
 	aliasTable[single.alias] = single.alias
 	fromClause := fmt.Sprintf("FROM fabriq_pg_graph_nodes %s", single.alias)
 	appendNodeConds(b, &conds, single, tidP, graphP)
-	return assembleQuery(b, "", fromClause, conds, aliasTable, whereStr, retItems, orderStr, limitStr, params)
+	return assembleQuery(b, "", fromClause, conds, aliasTable, whereStr, distinct, retItems, orderStr, limitStr, params)
 }
 
-func assembleQuery(b *sqlBuilder, cte, fromClause string, conds []string, aliasTable map[string]string, whereStr string, retItems []returnItem, orderStr, limitStr string, params map[string]any) (sqlText string, args []any, err error) {
+func assembleQuery(b *sqlBuilder, cte, fromClause string, conds []string, aliasTable map[string]string, whereStr string, distinct bool, retItems []returnItem, orderStr, limitStr string, params map[string]any) (sqlText string, args []any, err error) {
 	if strings.TrimSpace(whereStr) != "" {
 		wsql, werr := parseWhere(b, whereStr, aliasTable, params)
 		if werr != nil {
@@ -172,7 +191,11 @@ func assembleQuery(b *sqlBuilder, cte, fromClause string, conds []string, aliasT
 
 	var sb strings.Builder
 	sb.WriteString(cte)
-	sb.WriteString("SELECT ")
+	if distinct {
+		sb.WriteString("SELECT DISTINCT ")
+	} else {
+		sb.WriteString("SELECT ")
+	}
 	sb.WriteString(strings.Join(selectParts, ", "))
 	sb.WriteByte(' ')
 	sb.WriteString(fromClause)
@@ -268,8 +291,8 @@ func parseNode(raw, defaultAlias string, params map[string]any) (nodeSpec, error
 	return nodeSpec{alias: alias, label: label, props: props}, nil
 }
 
-func parseHops(varLen bool, minRaw, maxRaw string) (minHops, maxHops int, err error) {
-	if !varLen {
+func parseHops(varLenTok, minRaw, maxRaw string) (minHops, maxHops int, err error) {
+	if varLenTok == "" {
 		return 1, 1, nil
 	}
 	minHops = 1
@@ -280,6 +303,9 @@ func parseHops(varLen bool, minRaw, maxRaw string) (minHops, maxHops int, err er
 			return 0, 0, fmt.Errorf("fabriq: invalid min hops %q", minRaw)
 		}
 		minHops = n
+		if !strings.Contains(varLenTok, "..") {
+			return minHops, minHops, nil
+		}
 	}
 	if maxRaw != "" {
 		n, aerr := strconv.Atoi(maxRaw)

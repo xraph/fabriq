@@ -232,7 +232,7 @@ type AdaptivePoolConfig struct {
 type PostgresConfig struct {
 	DSN            string `yaml:"dsn" json:"dsn"`
 	PoolSize       int    `yaml:"pool_size" json:"pool_size"`
-	NativeFallback bool   `yaml:"nativeFallback" json:"nativeFallback"`
+	NativeFallback bool   `yaml:"native_fallback" json:"native_fallback"`
 }
 
 // ShardConfig locates one source-of-truth shard. When Config.Shards is

@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/xraph/fabriq"
 	"github.com/xraph/fabriq/core/command"
+	"github.com/xraph/fabriq/core/registry"
+	"github.com/xraph/fabriq/core/tenant"
+	"github.com/xraph/fabriq/fabriqtest"
 )
 
 func TestDispatchWithActions_ListsAndSimulatesActions(t *testing.T) {
@@ -101,5 +105,67 @@ func TestWithActions_OptionSetsConfig(t *testing.T) {
 	WithActions(ar, nil)(&cfg)
 	if cfg.Actions != ar {
 		t.Fatal("WithActions did not set Actions")
+	}
+}
+
+func TestExtension_BindActionsFromFabriq(t *testing.T) {
+	reg := registry.New()
+	reg.MustRegister(registry.EntitySpec{Name: "mcpdoc", Kind: registry.KindAggregate, Model: (*mcpDoc)(nil)})
+	ar := command.NewActionRegistry()
+	ar.MustRegister(command.ActionSpec{
+		Name:        "patch_doc",
+		Description: "Patch an mcpdoc title",
+		Build: func(_ context.Context, raw json.RawMessage) ([]command.Command, error) {
+			var in struct {
+				ID    string `json:"id"`
+				Title string `json:"title"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			return []command.Command{{
+				Entity: "mcpdoc", Op: command.OpPatch, AggID: in.ID,
+				Patch: map[string]any{"title": in.Title},
+			}}, nil
+		},
+	})
+	w := fabriqtest.NewWorld(reg)
+	f, err := fabriq.New(reg, fabriq.Ports{Store: w.Store, Relational: w.Rel}, fabriq.WithActions(ar))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	// When neither Actions nor ActionExec is set, bindActions pulls both from f.
+	var cfgAuto config
+	bindActions(&cfgAuto, f)
+	if cfgAuto.Actions != ar || cfgAuto.ActionExec != f {
+		t.Fatalf("expected auto-bound Actions and ActionExec from Fabriq, got actions=%v exec=%v", cfgAuto.Actions, cfgAuto.ActionExec)
+	}
+
+	// When WithActions(ar, nil) is set, bindActions populates ActionExec from f.
+	var cfgExec config
+	WithActions(ar, nil)(&cfgExec)
+	bindActions(&cfgExec, f)
+	if cfgExec.Actions != ar || cfgExec.ActionExec != f {
+		t.Fatalf("expected ActionExec bound from Fabriq, got actions=%v exec=%v", cfgExec.Actions, cfgExec.ActionExec)
+	}
+
+	// Verify OpPatch action simulation works end-to-end through the bound Fabriq.
+	ctx, err := tenant.WithTenant(context.Background(), "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := f.Exec(ctx, command.Command{Entity: "mcpdoc", Op: command.OpCreate, Payload: &mcpDoc{Title: "V1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]string{"id": created.AggID, "title": "V2"})
+	sim, err := cfgExec.ActionExec.SimulateAction(ctx, "patch_doc", raw)
+	if err != nil {
+		t.Fatalf("SimulateAction patch_doc: %v", err)
+	}
+	if len(sim.ValidationErrors) != 0 || len(sim.Diffs) != 1 || sim.Diffs[0].Before["title"] != "V1" || sim.Diffs[0].After["title"] != "V2" {
+		t.Fatalf("unexpected simulation result: %+v", sim)
 	}
 }

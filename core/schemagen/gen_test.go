@@ -5,6 +5,7 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,16 @@ import (
 	"github.com/xraph/fabriq/core/registry"
 	"github.com/xraph/fabriq/core/schemagen"
 )
+
+// ExportedWidget is an exported model for same-package payload generation tests.
+type ExportedWidget struct {
+	grove.BaseModel `grove:"table:exported_widgets"`
+
+	ID       string `grove:"id,pk"`
+	TenantID string `grove:"tenant_id,notnull"`
+	Version  int64  `grove:"version,notnull"`
+	Label    string `grove:"label,notnull"`
+}
 
 type assetModel struct {
 	grove.BaseModel `grove:"table:assets"`
@@ -107,6 +118,8 @@ func TestGenerate_ProducesGofmtCleanTypedDescriptorsAndConstructors(t *testing.T
 		`"github.com/xraph/fabriq/core/query"`,
 		"type Field[T any] struct",
 		"type StringField struct{ Field[string] }",
+		"func (f Field[T]) Asc() string",
+		"func (f Field[T]) Desc() string",
 		"func (f StringField) Like(pattern string) query.Cond",
 		"func (f StringField) ILike(pattern string) query.Cond",
 		`AssetEntity = "asset"`,
@@ -124,7 +137,9 @@ func TestGenerate_ProducesGofmtCleanTypedDescriptorsAndConstructors(t *testing.T
 		`SiteID StringField`,
 		`Size Field[int64]`,
 		`CreatedAt Field[time.Time]`,
-		"func CreateFsItem(",
+		"func CreateFsItem(aggID string, payload map[string]any) command.Command",
+		"func UpdateFsItem(aggID string, payload map[string]any, expectedVersion ...int64) command.Command",
+		"func UpsertFsItem(aggID string, payload map[string]any) command.Command",
 		`PageEntity = "page"`,
 	} {
 		// Compare ignoring run-of-spaces alignment introduced by gofmt.
@@ -169,6 +184,64 @@ func TestGenerate_UnknownEntityErrors(t *testing.T) {
 	if _, err := schemagen.Generate(reg, schemagen.Options{Entities: []string{"nope"}}); err == nil {
 		t.Fatal("expected error for unknown entity filter")
 	}
+}
+
+func TestGenerate_SamePackageTypedPayloadInvalidPackageAndLeadingDigit(t *testing.T) {
+	t.Run("same package uses unqualified model pointer without self-import", func(t *testing.T) {
+		reg := registry.New()
+		reg.MustRegister(registry.EntitySpec{
+			Name:  "exported_widget",
+			Kind:  registry.KindAggregate,
+			Model: (*ExportedWidget)(nil),
+		})
+		pkgPath := reflect.TypeOf(ExportedWidget{}).PkgPath()
+		src, err := schemagen.Generate(reg, schemagen.Options{
+			Package:     "schemagen_test",
+			PackagePath: pkgPath,
+		})
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		text := string(src)
+		if !strings.Contains(text, "func CreateExportedWidget(aggID string, payload *ExportedWidget) command.Command") {
+			t.Fatalf("expected typed *ExportedWidget payload:\n%s", text)
+		}
+		if strings.Contains(text, `"`+pkgPath+`"`) {
+			t.Fatalf("must not self-import package %s:\n%s", pkgPath, text)
+		}
+	})
+
+	t.Run("invalid package rejected", func(t *testing.T) {
+		reg := newTestRegistry(t)
+		for _, pkg := range []string{"123bad", "func", "my-pkg"} {
+			if _, err := schemagen.Generate(reg, schemagen.Options{Package: pkg}); err == nil {
+				t.Errorf("expected error for invalid package %q", pkg)
+			}
+		}
+	})
+
+	t.Run("leading digit entity prefixed", func(t *testing.T) {
+		reg := registry.New()
+		reg.MustRegister(registry.EntitySpec{
+			Name: "2fa_token",
+			Kind: registry.KindAggregate,
+			Schema: &registry.DynamicSchema{
+				Table:   "ds_2fa_tokens",
+				Columns: []registry.DynamicColumn{{Name: "secret", Type: registry.ColText, NotNull: true}},
+			},
+		})
+		src, err := schemagen.Generate(reg, schemagen.Options{Package: "typed"})
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		text := string(src)
+		if !strings.Contains(text, `E2faTokenEntity = "2fa_token"`) {
+			t.Fatalf("expected E2faTokenEntity constant:\n%s", text)
+		}
+		if _, err := parser.ParseFile(token.NewFileSet(), "schema_gen.go", src, parser.AllErrors); err != nil {
+			t.Fatalf("generated code failed to parse: %v\n%s", err, text)
+		}
+	})
 }
 
 func collapseSpaces(s string) string {

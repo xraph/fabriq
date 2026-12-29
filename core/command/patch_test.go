@@ -184,3 +184,35 @@ func TestOpPatch_RespectsExpectedVersionAndDynamicCoercion(t *testing.T) {
 		t.Fatalf("unexpected dynamic row: %+v", row)
 	}
 }
+
+func TestOpPatch_NoOpPatchStillEmitsChangedFieldsForDisjointFilter(t *testing.T) {
+	store := newOntologyStore()
+	x := newExecutor(t, store)
+	ctx := acmeCtx(t)
+
+	created, err := x.Exec(ctx, command.Command{
+		Entity:  "site",
+		Op:      command.OpCreate,
+		Payload: &cmdSite{Name: "Plant A", Note: "initial"},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	if _, err := x.Exec(ctx, command.Command{
+		Entity: "site",
+		Op:     command.OpPatch,
+		AggID:  created.AggID,
+		Patch:  map[string]any{"note": "initial"},
+	}); err != nil {
+		t.Fatalf("no-op patch: %v", err)
+	}
+
+	env := store.outbox[1]
+	if strings.Join(env.ChangedFields, ",") != "note" {
+		t.Fatalf("ChangedFields = %v, want [note] so TouchesAny stays scoped after JSON round-trip", env.ChangedFields)
+	}
+	if env.TouchesAny([]string{"name"}) {
+		t.Fatalf("no-op patch on note must not claim to touch name: ChangedFields=%v", env.ChangedFields)
+	}
+}

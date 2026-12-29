@@ -104,11 +104,19 @@ func mergePatchInTx(ctx context.Context, tx Tx, p *preparedCommand) (merged map[
 }
 
 // diffPatchedFields returns the sorted column names from patch whose value in
-// after differs from before.
+// after differs from before. When a patch makes no value changes (all values
+// matched the existing row), it falls back to the sorted patched keys so
+// OpPatch never emits an empty ChangedFields that Envelope.TouchesAny would
+// treat as a full-image update.
 func diffPatchedFields(before, after, patch map[string]any) []string {
 	var changed []string
 	for col := range patch {
 		if !reflect.DeepEqual(before[col], after[col]) {
+			changed = append(changed, col)
+		}
+	}
+	if len(changed) == 0 {
+		for col := range patch {
 			changed = append(changed, col)
 		}
 	}

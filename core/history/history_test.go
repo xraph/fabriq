@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -430,5 +431,359 @@ func TestForkTenant_HonorsBranchAuthorizer(t *testing.T) {
 	}
 	if _, err := bq.ForkTenant(parentCtx, "acme__branch_sandbox1", time.Now().UTC()); err != nil {
 		t.Fatalf("expected prefixed branch allowed, got %v", err)
+	}
+}
+
+type rlsSimBranchStore struct {
+	mu       sync.Mutex
+	branches map[string]history.Branch
+}
+
+func (s *rlsSimBranchStore) SaveBranch(_ context.Context, b history.Branch) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.branches[b.BranchTenantID]; exists {
+		return errors.New("ERROR: duplicate key value violates unique constraint (SQLSTATE 23505)")
+	}
+	s.branches[b.BranchTenantID] = b
+	return nil
+}
+
+func (s *rlsSimBranchStore) GetBranch(ctx context.Context, branchTenantID string) (history.Branch, bool, error) {
+	tid, err := tenant.Require(ctx)
+	if err != nil {
+		return history.Branch{}, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.branches[branchTenantID]
+	if !ok || (b.BranchTenantID != tid && b.ParentTenantID != tid) {
+		return history.Branch{}, false, nil
+	}
+	return b, true, nil
+}
+
+func (s *rlsSimBranchStore) ListBranches(ctx context.Context, parentTenantID string) ([]history.Branch, error) {
+	tid, err := tenant.Require(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []history.Branch
+	for _, b := range s.branches {
+		if b.ParentTenantID == parentTenantID && parentTenantID == tid {
+			out = append(out, b)
+		}
+	}
+	return out, nil
+}
+
+func TestForkTenant_RLSScopedBranchStoreDetectsForeignBranchCollision(t *testing.T) {
+	reg := testRegistry(t)
+	rel := newMemRel()
+	hs := history.NewMemoryHistoryStore()
+	bs := &rlsSimBranchStore{branches: map[string]history.Branch{}}
+	bq := history.NewBranchedRelationalQuerier(rel, hs, reg, history.WithBranchStore(bs))
+
+	betaCtx := tenant.MustWithTenant(context.Background(), "beta")
+	alphaCtx := tenant.MustWithTenant(context.Background(), "alpha")
+
+	if _, err := bq.ForkTenant(betaCtx, "shared-branch", time.Time{}); err != nil {
+		t.Fatalf("beta ForkTenant: %v", err)
+	}
+	if _, err := bq.ForkTenant(alphaCtx, "shared-branch", time.Time{}); !errors.Is(err, fabriqerr.ErrConflict) {
+		t.Fatalf("alpha colliding ForkTenant got %v, want errors.Is ErrConflict", err)
+	}
+}
+
+// groveOnlyAsset intentionally omits json tags on SiteID/CreatedAt to match
+// grove-only entity models whose event payloads are column-keyed.
+type groveOnlyAsset struct {
+	grove.BaseModel `grove:"table:grove_only_assets"`
+
+	ID        string    `grove:"id,pk"`
+	TenantID  string    `grove:"tenant_id,notnull"`
+	Version   int64     `grove:"version,notnull"`
+	SiteID    string    `grove:"site_id"`
+	CreatedAt time.Time `grove:"created_at" json:"created_at"`
+}
+
+type groveOnlyRel struct {
+	mu   sync.Mutex
+	rows map[string]map[string]groveOnlyAsset
+}
+
+func newGroveOnlyRel() *groveOnlyRel {
+	return &groveOnlyRel{rows: map[string]map[string]groveOnlyAsset{}}
+}
+
+func (m *groveOnlyRel) Get(ctx context.Context, entity, id string, into any) error {
+	tid, err := tenant.Require(ctx)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, ok := m.rows[tid][id]
+	if !ok {
+		return &fabriqerr.NotFoundError{Entity: entity, ID: id}
+	}
+	*(into.(*groveOnlyAsset)) = row
+	return nil
+}
+
+func (m *groveOnlyRel) GetMany(ctx context.Context, _ string, ids []string, into any) error {
+	tid, err := tenant.Require(ctx)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*groveOnlyAsset
+	for _, id := range ids {
+		if row, ok := m.rows[tid][id]; ok {
+			r := row
+			out = append(out, &r)
+		}
+	}
+	*(into.(*[]*groveOnlyAsset)) = out
+	return nil
+}
+
+func (m *groveOnlyRel) List(ctx context.Context, _ string, _ query.ListQuery, into any) error {
+	tid, err := tenant.Require(ctx)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*groveOnlyAsset
+	for _, row := range m.rows[tid] {
+		r := row
+		out = append(out, &r)
+	}
+	*(into.(*[]*groveOnlyAsset)) = out
+	return nil
+}
+
+func (m *groveOnlyRel) Query(context.Context, any, string, ...any) error {
+	return fabriqerr.ErrRawSQLUnsupported
+}
+
+func TestBranchedRelationalQuerierDecodesGroveOnlyModels(t *testing.T) {
+	reg := registry.New()
+	reg.MustRegister(registry.EntitySpec{Name: "grove_asset", Kind: registry.KindAggregate, Model: (*groveOnlyAsset)(nil)})
+
+	base := newGroveOnlyRel()
+	hist := history.NewMemoryHistoryStore()
+	bq := history.NewBranchedRelationalQuerier(base, hist, reg)
+
+	parentCtx := tenant.MustWithTenant(context.Background(), "parent")
+	t1 := time.Date(2026, 12, 29, 8, 30, 0, 0, time.UTC)
+	payload := json.RawMessage(`{"id":"g1","tenant_id":"parent","version":1,"site_id":"site-west","created_at":"2026-12-29T08:30:00Z"}`)
+	if err := hist.Record(parentCtx, history.VersionRecord{
+		TenantID: "parent", Entity: "grove_asset", AggID: "g1", Version: 1,
+		Op: "created", Payload: payload, RecordedAt: t1,
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	if _, err := bq.ForkTenant(parentCtx, "branch-grove", t1.Add(time.Minute)); err != nil {
+		t.Fatalf("ForkTenant: %v", err)
+	}
+	branchCtx := tenant.MustWithTenant(context.Background(), "branch-grove")
+
+	var got groveOnlyAsset
+	if err := bq.Get(branchCtx, "grove_asset", "g1", &got); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.SiteID != "site-west" || !got.CreatedAt.Equal(t1) || got.TenantID != "parent" {
+		t.Fatalf("Get decoded = %+v, want site_id=site-west tenant_id=parent created_at=%s", got, t1)
+	}
+
+	var many []*groveOnlyAsset
+	if err := bq.GetMany(branchCtx, "grove_asset", []string{"g1"}, &many); err != nil {
+		t.Fatalf("GetMany: %v", err)
+	}
+	if len(many) != 1 || many[0].SiteID != "site-west" || !many[0].CreatedAt.Equal(t1) {
+		t.Fatalf("GetMany decoded = %+v, want site-west and %s", many, t1)
+	}
+
+	var listed []*groveOnlyAsset
+	if err := bq.List(branchCtx, "grove_asset", query.ListQuery{Where: query.Where{query.Eq("site_id", "site-west")}}, &listed); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(listed) != 1 || listed[0].SiteID != "site-west" || !listed[0].CreatedAt.Equal(t1) {
+		t.Fatalf("List decoded = %+v, want site-west and %s", listed, t1)
+	}
+}
+
+type fakeCmdTx struct {
+	store *fakeCmdStore
+	stage []func()
+}
+
+func (tx *fakeCmdTx) CurrentVersion(_ context.Context, ent *registry.Entity, aggID string) (int64, error) {
+	tx.store.mu.Lock()
+	defer tx.store.mu.Unlock()
+	return tx.store.versions[ent.Spec.Name+"/"+aggID], nil
+}
+
+func (tx *fakeCmdTx) ApplyChange(_ context.Context, ent *registry.Entity, op command.Op, aggID string, version int64, _ map[string]any) error {
+	key := ent.Spec.Name + "/" + aggID
+	tx.stage = append(tx.stage, func() {
+		if op == command.OpDelete {
+			delete(tx.store.versions, key)
+			return
+		}
+		tx.store.versions[key] = version
+	})
+	return nil
+}
+
+func (tx *fakeCmdTx) AppendOutbox(_ context.Context, env event.Envelope) error {
+	tx.stage = append(tx.stage, func() { tx.store.outbox = append(tx.store.outbox, env) })
+	return nil
+}
+
+func (tx *fakeCmdTx) Exec(_ context.Context, sql string, args ...any) error {
+	tx.stage = append(tx.stage, func() { tx.store.execs = append(tx.store.execs, sql+" "+strings.Join(make([]string, len(args)), ",")) })
+	return nil
+}
+
+type fakeCmdStore struct {
+	mu       sync.Mutex
+	versions map[string]int64
+	outbox   []event.Envelope
+	execs    []string
+}
+
+func newFakeCmdStore() *fakeCmdStore {
+	return &fakeCmdStore{versions: map[string]int64{}}
+}
+
+func (s *fakeCmdStore) InTenantTx(ctx context.Context, fn func(ctx context.Context, tx command.Tx) error) error {
+	tx := &fakeCmdTx{store: s}
+	if err := fn(ctx, tx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, commit := range tx.stage {
+		commit()
+	}
+	return nil
+}
+
+type txRecordingHistoryStore struct {
+	*history.MemoryHistoryStore
+	recordCalls   int
+	recordTxCalls int
+	vetoErr       error
+}
+
+func (s *txRecordingHistoryStore) Record(ctx context.Context, rec history.VersionRecord) error {
+	s.recordCalls++
+	return s.MemoryHistoryStore.Record(ctx, rec)
+}
+
+func (s *txRecordingHistoryStore) RecordTx(ctx context.Context, tx command.Tx, rec history.VersionRecord) error {
+	s.recordTxCalls++
+	if s.vetoErr != nil {
+		return s.vetoErr
+	}
+	if err := tx.Exec(ctx, "INSERT INTO fabriq_aggregate_history", rec.Entity, rec.AggID, rec.Version); err != nil {
+		return err
+	}
+	return s.MemoryHistoryStore.Record(ctx, rec)
+}
+
+func TestLifecycleHookWithCommandExecutorAndTxRecorder(t *testing.T) {
+	reg := testRegistry(t)
+	cmdStore := newFakeCmdStore()
+	histStore := &txRecordingHistoryStore{MemoryHistoryStore: history.NewMemoryHistoryStore()}
+	hook := history.NewLifecycleHook(histStore, history.WithEntities("asset"))
+
+	clock := time.Date(2026, 12, 29, 11, 0, 0, 0, time.UTC)
+	exec, err := command.NewExecutor(reg, cmdStore,
+		command.WithClock(func() time.Time {
+			out := clock
+			clock = clock.Add(time.Minute)
+			return out
+		}),
+		command.WithHooks(hook),
+	)
+	if err != nil {
+		t.Fatalf("NewExecutor: %v", err)
+	}
+
+	ctx := tenant.MustWithTenant(context.Background(), "acme")
+	created, err := exec.Exec(ctx, command.Command{
+		Entity:  "asset",
+		Op:      command.OpCreate,
+		AggID:   "a1",
+		Payload: &histAsset{Name: "Pump 1", Status: "active"},
+	})
+	if err != nil {
+		t.Fatalf("OpCreate: %v", err)
+	}
+	if _, err = exec.Exec(ctx, command.Command{
+		Entity:  "asset",
+		Op:      command.OpUpdate,
+		AggID:   created.AggID,
+		Payload: &histAsset{Name: "Pump 1B", Status: "idle"},
+	}); err != nil {
+		t.Fatalf("OpUpdate: %v", err)
+	}
+	if _, err = exec.Exec(ctx, command.Command{
+		Entity: "asset",
+		Op:     command.OpDelete,
+		AggID:  created.AggID,
+	}); err != nil {
+		t.Fatalf("OpDelete: %v", err)
+	}
+
+	if histStore.recordCalls != 0 {
+		t.Fatalf("expected Record NOT called when TxHistoryRecorder is implemented, got %d", histStore.recordCalls)
+	}
+	if histStore.recordTxCalls != 3 {
+		t.Fatalf("recordTxCalls = %d, want 3", histStore.recordTxCalls)
+	}
+	if len(cmdStore.execs) != 3 {
+		t.Fatalf("cmdStore.execs = %d, want 3", len(cmdStore.execs))
+	}
+
+	v1, err := histStore.GetAsOfVersion(ctx, "asset", "a1", 1)
+	if err != nil || v1.Version != 1 || v1.Deleted {
+		t.Fatalf("GetAsOfVersion(1) = (%+v, %v)", v1, err)
+	}
+	tCreate := time.Date(2026, 12, 29, 11, 0, 30, 0, time.UTC)
+	atCreate, err := histStore.GetAsOfTime(ctx, "asset", "a1", tCreate)
+	if err != nil || atCreate.Version != 1 {
+		t.Fatalf("GetAsOfTime(create+30s) = (%+v, %v), want v1", atCreate, err)
+	}
+	v3, err := histStore.GetAsOfVersion(ctx, "asset", "a1", 3)
+	if err != nil || !v3.Deleted {
+		t.Fatalf("GetAsOfVersion(3) = (%+v, %v), want deleted", v3, err)
+	}
+
+	// Veto from RecordTx rolls back the command transaction.
+	veto := errors.New("history veto")
+	histStore.vetoErr = veto
+	outboxBefore := len(cmdStore.outbox)
+	if _, err := exec.Exec(ctx, command.Command{
+		Entity:  "asset",
+		Op:      command.OpCreate,
+		AggID:   "a2",
+		Payload: &histAsset{Name: "Blocked", Status: "active"},
+	}); !errors.Is(err, veto) {
+		t.Fatalf("expected veto error, got %v", err)
+	}
+	if len(cmdStore.outbox) != outboxBefore {
+		t.Fatalf("outbox grew on veto rollback: %d -> %d", outboxBefore, len(cmdStore.outbox))
+	}
+	if cmdStore.versions["asset/a2"] != 0 {
+		t.Fatalf("version persisted on veto rollback: %d", cmdStore.versions["asset/a2"])
 	}
 }

@@ -97,7 +97,7 @@ func loadSnapshotTables(ctx context.Context, q snapshotQuerier, schemaName strin
 }
 
 func loadSnapshotColumns(ctx context.Context, q snapshotQuerier, schemaName string, byName map[string]*schemadiff.Table) error {
-	const sqlCols = `SELECT table_name, column_name, data_type, is_nullable, column_default
+	const sqlCols = `SELECT table_name, column_name, data_type, udt_name, is_nullable, column_default
 		FROM information_schema.columns
 		WHERE table_schema = $1
 		ORDER BY table_name, ordinal_position`
@@ -108,9 +108,9 @@ func loadSnapshotColumns(ctx context.Context, q snapshotQuerier, schemaName stri
 	defer func() { _ = rows.Close() }()
 
 	for rows.Next() {
-		var tblName, colName, dataType, isNullable string
+		var tblName, colName, dataType, udtName, isNullable string
 		var colDefault sql.NullString
-		if serr := rows.Scan(&tblName, &colName, &dataType, &isNullable, &colDefault); serr != nil {
+		if serr := rows.Scan(&tblName, &colName, &dataType, &udtName, &isNullable, &colDefault); serr != nil {
 			return fmt.Errorf("fabriq: snapshot columns scan: %w", serr)
 		}
 		tbl, ok := byName[tblName]
@@ -126,7 +126,7 @@ func loadSnapshotColumns(ctx context.Context, q snapshotQuerier, schemaName stri
 		}
 		tbl.Columns = append(tbl.Columns, schemadiff.Column{
 			Name:    colName,
-			Type:    schemadiff.NormalizeType(dataType),
+			Type:    snapshotColumnType(dataType, udtName),
 			NotNull: isNullable != "YES",
 			Default: def,
 		})
@@ -137,11 +137,25 @@ func loadSnapshotColumns(ctx context.Context, q snapshotQuerier, schemaName stri
 	return nil
 }
 
+func snapshotColumnType(dataType, udtName string) string {
+	switch strings.ToUpper(strings.TrimSpace(dataType)) {
+	case "ARRAY":
+		return schemadiff.NormalizeType(strings.TrimPrefix(udtName, "_")) + "[]"
+	case "USER-DEFINED":
+		return schemadiff.NormalizeType(udtName)
+	default:
+		return schemadiff.NormalizeType(dataType)
+	}
+}
+
 func loadSnapshotIndexes(ctx context.Context, q snapshotQuerier, schemaName string, byName map[string]*schemadiff.Table) error {
-	const sqlIndexes = `SELECT tablename, indexname, indexdef
-		FROM pg_indexes
-		WHERE schemaname = $1
-		ORDER BY tablename, indexname`
+	const sqlIndexes = `SELECT i.tablename, i.indexname, i.indexdef, COALESCE(ix.indisprimary, false)
+		FROM pg_indexes i
+		LEFT JOIN pg_namespace n ON n.nspname = i.schemaname
+		LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = i.indexname
+		LEFT JOIN pg_index ix ON ix.indexrelid = c.oid
+		WHERE i.schemaname = $1
+		ORDER BY i.tablename, i.indexname`
 	rows, err := q.Query(ctx, sqlIndexes, schemaName)
 	if err != nil {
 		return fmt.Errorf("fabriq: snapshot indexes query: %w", err)
@@ -150,7 +164,8 @@ func loadSnapshotIndexes(ctx context.Context, q snapshotQuerier, schemaName stri
 
 	for rows.Next() {
 		var tblName, idxName, idxDef string
-		if serr := rows.Scan(&tblName, &idxName, &idxDef); serr != nil {
+		var isPrimary bool
+		if serr := rows.Scan(&tblName, &idxName, &idxDef, &isPrimary); serr != nil {
 			return fmt.Errorf("fabriq: snapshot indexes scan: %w", serr)
 		}
 		tbl, ok := byName[tblName]
@@ -158,7 +173,7 @@ func loadSnapshotIndexes(ctx context.Context, q snapshotQuerier, schemaName stri
 			continue
 		}
 		uniq, cols, where := parseIndexDef(idxDef)
-		if idxName == tblName+"_pkey" {
+		if isPrimary || idxName == tblName+"_pkey" {
 			tbl.PrimaryKey = cols
 			pkSet := make(map[string]bool, len(cols))
 			for _, pk := range cols {
@@ -175,7 +190,7 @@ func loadSnapshotIndexes(ctx context.Context, q snapshotQuerier, schemaName stri
 			Name:    idxName,
 			Columns: cols,
 			Unique:  uniq,
-			Where:   where,
+			Where:   schemadiff.NormalizePredicate(where),
 		})
 	}
 	if rerr := rows.Err(); rerr != nil {

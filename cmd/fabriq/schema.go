@@ -51,6 +51,7 @@ func schemaCommand() cli.Command {
 
 	gen := cli.NewCommand("gen", "Generate typed field descriptors, query builders, and command constructors", runSchemaGen)
 	gen.AddFlag(cli.NewStringFlag("package", "p", "Output Go package name", "schemagen"))
+	gen.AddFlag(cli.NewStringFlag("package-path", "", "Import path of the output Go package (avoids self-importing models)", ""))
 	gen.AddFlag(cli.NewStringFlag("out", "o", "Output file path (empty prints to stdout)", ""))
 	gen.AddFlag(cli.NewStringFlag("entities", "", "Comma-separated entity names to include (empty = all)", ""))
 
@@ -84,7 +85,7 @@ func runSchemaDiff(ctx cli.CommandContext) error {
 
 	opts := schemadiff.DiffOptions{}
 	if !ctx.Bool("include-extra-tables") {
-		opts.IgnoreTable = isInfraTable
+		opts.IgnoreExtraTable = isInfraTable
 	}
 	plan := schemadiff.DiffWithOptions(desired, actual, opts)
 
@@ -105,6 +106,9 @@ func runSchemaDiff(ctx cli.CommandContext) error {
 		}
 		if werr := os.WriteFile(emitPath, src, 0o600); werr != nil {
 			return werr
+		}
+		if !ctx.Bool("json") {
+			ctx.Success("wrote " + emitPath)
 		}
 	}
 
@@ -144,8 +148,9 @@ func runSchemaGen(ctx cli.CommandContext) error {
 		return err
 	}
 	src, err := schemagen.Generate(reg, schemagen.Options{
-		Package:  ctx.String("package"),
-		Entities: splitList(ctx.String("entities")),
+		Package:     ctx.String("package"),
+		PackagePath: ctx.String("package-path"),
+		Entities:    splitList(ctx.String("entities")),
 	})
 	if err != nil {
 		return err

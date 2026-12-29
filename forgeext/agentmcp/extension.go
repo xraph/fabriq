@@ -10,6 +10,7 @@ import (
 
 	"github.com/xraph/forge"
 
+	"github.com/xraph/fabriq"
 	"github.com/xraph/fabriq/core/agent"
 	"github.com/xraph/fabriq/core/command"
 	"github.com/xraph/fabriq/forgeext"
@@ -124,11 +125,26 @@ func (e *Extension) Start(_ context.Context) error {
 	if err != nil {
 		return fmt.Errorf("fabriq-agent-mcp: build toolkit: %w", err)
 	}
+	bindActions(&e.cfg, f)
 	e.mu.Lock()
 	e.tk = tk
 	e.mu.Unlock()
 	e.MarkStarted()
 	return nil
+}
+
+// bindActions auto-wires Actions (when unset) and ActionExec (when Actions is
+// configured without an explicit executor) from the started Fabriq facade.
+func bindActions(cfg *config, f *fabriq.Fabriq) {
+	if f == nil {
+		return
+	}
+	if cfg.Actions == nil && f.Actions() != nil {
+		cfg.Actions = f.Actions()
+	}
+	if cfg.Actions != nil && cfg.ActionExec == nil {
+		cfg.ActionExec = f
+	}
 }
 
 // Stop stops the extension.

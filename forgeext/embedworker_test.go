@@ -254,4 +254,22 @@ func TestEmbedHandler_SkipsWhenChangedFieldsMissEmbedFields(t *testing.T) {
 	if !found {
 		t.Fatalf("event touching embedded field should have been indexed; matches=%+v", matches)
 	}
+
+	// Deleted events must never be skipped even if ChangedFields is disjoint.
+	envDel := env
+	envDel.AggID = "d-match"
+	envDel.Type = "ewdoc.deleted"
+	envDel.ChangedFields = []string{"unrelated"}
+	if err := handle("s-del", envDel); err != nil {
+		t.Fatalf("handle deleted event: %v", err)
+	}
+	matches = nil
+	if err := w.Vector.Similar(ctx, query.VectorQuery{Entity: "ewdoc", Embedding: []float32{1, 0, 0}, K: 10}, &matches); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range matches {
+		if m.ID == "d-match" {
+			t.Fatalf("deleted event must not be skipped by TouchesAny; vector %q survived", m.ID)
+		}
+	}
 }

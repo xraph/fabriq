@@ -124,6 +124,9 @@ func TestErrorTypeAndClassify(t *testing.T) {
 			t.Fatalf("Classify(%v) = %q, want %q", err, got, want)
 		}
 	}
+	if got := telemetry.Classify(fmt.Errorf("wrap: %w", fabriqerr.ErrConflict)); got != telemetry.ResultConflict {
+		t.Fatalf("Classify(ErrConflict) = %q, want %q", got, telemetry.ResultConflict)
+	}
 }
 
 func TestWithoutBaggage(t *testing.T) {

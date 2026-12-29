@@ -2,6 +2,7 @@ package forgeext
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -217,6 +218,11 @@ func overlayStoreCredentialsFromEnv(cfg *fabriq.Config, getenv func(string) stri
 	}
 	set(&cfg.Analytics.DSN, "FABRIQ_ANALYTICS_DSN")
 	set(&cfg.Analytics.HashSalt, "FABRIQ_ANALYTICS_HASH_SALT")
+	if v := getenv("FABRIQ_POSTGRES_NATIVE_FALLBACK"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Postgres.NativeFallback = b
+		}
+	}
 	set(&cfg.Redis.Username, "FABRIQ_REDIS_USERNAME")
 	set(&cfg.Redis.Password, "FABRIQ_REDIS_PASSWORD")
 	set(&cfg.Redis.TLSMode, "FABRIQ_REDIS_TLS_MODE")

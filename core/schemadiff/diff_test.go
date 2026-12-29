@@ -389,6 +389,211 @@ func TestDiffWithOptions_IgnoreTable(t *testing.T) {
 	}
 }
 
+func TestDiffWithOptions_IgnoreExtraTable(t *testing.T) {
+	desired := schemadiff.DesiredSchema{
+		Tables: []schemadiff.Table{
+			{Name: "fabriq_fs_nodes", Columns: []schemadiff.Column{{Name: "id", Type: "TEXT", IsPK: true, NotNull: true}}},
+		},
+	}
+	actual := schemadiff.ActualSchema{
+		Tables: []schemadiff.Table{
+			{Name: "fabriq_outbox"},
+			{Name: "grove_migrations"},
+			{Name: "stale_domain"},
+		},
+	}
+	plan := schemadiff.DiffWithOptions(desired, actual, schemadiff.DiffOptions{
+		IgnoreExtraTable: func(name string) bool {
+			return strings.HasPrefix(name, "fabriq_") || name == "grove_migrations"
+		},
+	})
+	if len(plan.Changes) != 2 {
+		t.Fatalf("expected 2 changes (add fabriq_fs_nodes, drop stale_domain), got %+v", plan.Changes)
+	}
+	if plan.Changes[0].Kind != schemadiff.ChangeAddTable || plan.Changes[0].Table != "fabriq_fs_nodes" {
+		t.Errorf("change[0] = %+v, want add_table fabriq_fs_nodes", plan.Changes[0])
+	}
+	if plan.Changes[1].Kind != schemadiff.ChangeDropTable || plan.Changes[1].Table != "stale_domain" {
+		t.Errorf("change[1] = %+v, want drop_table stale_domain", plan.Changes[1])
+	}
+}
+
+func TestNormalizeDefaultAndPredicate(t *testing.T) {
+	defaultCases := map[string]string{
+		"''::text":                    "''",
+		"'{}'::jsonb":                 "'{}'",
+		"('open'::character varying)": "'open'",
+		"FALSE":                       "false",
+		"TRUE":                        "true",
+		"NOW()":                       "now()",
+		"CURRENT_TIMESTAMP":           "current_timestamp",
+		"(0)":                         "0",
+		"  ''::character varying  ":   "''",
+		"NULL::text":                  "null",
+	}
+	for in, want := range defaultCases {
+		if got := schemadiff.NormalizeDefault(in); got != want {
+			t.Errorf("NormalizeDefault(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	predCases := map[string]string{
+		"(deleted_at IS NULL)":    "deleted_at IS NULL",
+		"(  scope_id   IS NULL )": "scope_id IS NULL",
+		"((a = 1) AND (b = 2))":   "(a = 1) AND (b = 2)",
+		"":                        "",
+	}
+	for in, want := range predCases {
+		if got := schemadiff.NormalizePredicate(in); got != want {
+			t.Errorf("NormalizePredicate(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	desired := schemadiff.DesiredSchema{
+		Tables: []schemadiff.Table{{
+			Name: "notes",
+			Columns: []schemadiff.Column{
+				{Name: "id", Type: "TEXT", IsPK: true, NotNull: true},
+				{Name: "body", Type: "TEXT", Default: "''"},
+				{Name: "meta", Type: "JSONB", Default: "'{}'"},
+				{Name: "status", Type: "TEXT", Default: "'open'"},
+				{Name: "active", Type: "BOOLEAN", Default: "false"},
+				{Name: "created_at", Type: "TIMESTAMPTZ", Default: "now()"},
+			},
+			Indexes: []schemadiff.Index{
+				{Name: "notes_live_idx", Columns: []string{"id"}, Where: "deleted_at IS NULL"},
+			},
+		}},
+	}
+	actual := schemadiff.ActualSchema{
+		Tables: []schemadiff.Table{{
+			Name: "notes",
+			Columns: []schemadiff.Column{
+				{Name: "id", Type: "TEXT", IsPK: true, NotNull: true},
+				{Name: "body", Type: "TEXT", Default: "''::text"},
+				{Name: "meta", Type: "JSONB", Default: "'{}'::jsonb"},
+				{Name: "status", Type: "TEXT", Default: "('open'::character varying)"},
+				{Name: "active", Type: "BOOLEAN", Default: "FALSE"},
+				{Name: "created_at", Type: "TIMESTAMPTZ", Default: "NOW()"},
+			},
+			Indexes: []schemadiff.Index{
+				{Name: "notes_live_idx", Columns: []string{"id"}, Where: "(deleted_at IS NULL)"},
+			},
+		}},
+	}
+	if plan := schemadiff.Diff(desired, actual); !plan.Empty() {
+		t.Fatalf("expected empty plan after normalization, got %+v", plan.Changes)
+	}
+}
+
+func TestDiff_ScopeAwareRLSUpgrade(t *testing.T) {
+	reg := testRegistry(t)
+	desired, err := schemadiff.FromRegistry(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	widgets := findTable(t, desired.Tables, "widgets")
+	actualTable := widgets
+	actualTable.RLSPolicies = []schemadiff.Policy{{
+		Name:  "tenant_isolation",
+		Using: "(tenant_id = current_setting('app.tenant_id'::text, true))",
+	}}
+	plan := schemadiff.Diff(
+		schemadiff.DesiredSchema{Tables: []schemadiff.Table{widgets}},
+		schemadiff.ActualSchema{Tables: []schemadiff.Table{actualTable}},
+	)
+	if len(plan.Changes) != 1 || plan.Changes[0].Kind != schemadiff.ChangeAddRLSPolicy || plan.Changes[0].Policy != "tenant_isolation" {
+		t.Fatalf("expected scope-aware policy upgrade change, got %+v", plan.Changes)
+	}
+	if plan.Changes[0].NewPolicy == nil || !strings.Contains(plan.Changes[0].NewPolicy.Using, "app.scope_id") {
+		t.Fatalf("expected new policy to include app.scope_id, got %+v", plan.Changes[0].NewPolicy)
+	}
+}
+
+func TestRenderMigration_Hardening(t *testing.T) {
+	t.Run("long migration name exceeds 64 chars", func(t *testing.T) {
+		src, err := schemadiff.RenderMigration(schemadiff.Plan{}, schemadiff.RenderOptions{
+			Package: "migrations",
+			Name:    "add_very_long_descriptive_name_for_multiple_entity_tables_and_indexes_v2",
+			Version: "202612290041",
+		})
+		if err != nil {
+			t.Fatalf("expected long migration name to succeed, got %v", err)
+		}
+		if _, err := format.Source(src); err != nil {
+			t.Fatalf("invalid gofmt: %v\n%s", err, src)
+		}
+	})
+
+	t.Run("invalid package rejected", func(t *testing.T) {
+		for _, pkg := range []string{"123bad", "func", "my-pkg"} {
+			if _, err := schemadiff.RenderMigration(schemadiff.Plan{}, schemadiff.RenderOptions{
+				Package: pkg,
+				Name:    "ok",
+				Version: "202612290041",
+			}); err == nil {
+				t.Errorf("expected invalid package %q to fail", pkg)
+			}
+		}
+	})
+
+	t.Run("standalone package uses inline exec loop", func(t *testing.T) {
+		plan := schemadiff.Plan{
+			Changes: []schemadiff.Change{
+				schemadiff.Classify(schemadiff.Change{
+					Kind:   schemadiff.ChangeAddColumn,
+					Table:  "widgets",
+					Column: "color",
+					To:     &schemadiff.Column{Name: "color", Type: "TEXT"},
+				}),
+			},
+		}
+		src, err := schemadiff.RenderMigration(plan, schemadiff.RenderOptions{
+			Package: "custommig",
+			Name:    "add_color",
+			Version: "202612290042",
+		})
+		if err != nil {
+			t.Fatalf("RenderMigration: %v", err)
+		}
+		text := string(src)
+		if !strings.Contains(text, "exec.Exec(ctx, stmt)") || strings.Contains(text, "execAll(") {
+			t.Fatalf("standalone package must use inline exec.Exec loop:\n%s", text)
+		}
+	})
+
+	t.Run("empty and irreversible plans are gofmt-clean", func(t *testing.T) {
+		emptySrc, err := schemadiff.RenderMigration(schemadiff.Plan{}, schemadiff.RenderOptions{
+			Package: "custommig",
+			Name:    "empty",
+			Version: "202612290043",
+		})
+		if err != nil {
+			t.Fatalf("empty plan: %v", err)
+		}
+		if formatted, ferr := format.Source(emptySrc); ferr != nil || !bytes.Equal(emptySrc, formatted) {
+			t.Fatalf("empty plan not gofmt-clean: %v\n%s", ferr, emptySrc)
+		}
+
+		irrevPlan := schemadiff.Plan{
+			Changes: []schemadiff.Change{
+				schemadiff.Classify(schemadiff.Change{Kind: schemadiff.ChangeDropTable, Table: "old_tbl"}),
+			},
+		}
+		irrevSrc, err := schemadiff.RenderMigration(irrevPlan, schemadiff.RenderOptions{
+			Package: "custommig",
+			Name:    "drop_old",
+			Version: "202612290044",
+		})
+		if err != nil {
+			t.Fatalf("irreversible plan: %v", err)
+		}
+		if formatted, ferr := format.Source(irrevSrc); ferr != nil || !bytes.Equal(irrevSrc, formatted) {
+			t.Fatalf("irreversible plan not gofmt-clean: %v\n%s", ferr, irrevSrc)
+		}
+	})
+}
+
 func TestRenderMigration_ValidGofmtAndContent(t *testing.T) {
 	reg := testRegistry(t)
 	desired, err := schemadiff.FromRegistry(reg)

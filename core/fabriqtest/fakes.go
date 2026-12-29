@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"reflect"
 	"sort"
@@ -73,7 +74,7 @@ func NewWorld(reg *registry.Registry) *World {
 	rel := &FakeRelational{reg: reg, db: db}
 	return &World{
 		Registry:    reg,
-		Store:       &FakeStore{db: db},
+		Store:       &FakeStore{db: db, idem: map[string]command.IdempotencyRecord{}},
 		Rel:         rel,
 		Graph:       NewFakeGraph(reg, rel),
 		Search:      NewFakeSearch(reg),
