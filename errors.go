@@ -28,6 +28,10 @@ var (
 	// does not match the stored aggregate version.
 	ErrVersionConflict = fabriqerr.ErrVersionConflict
 
+	// ErrConflict is returned on generic write conflicts (for example, reusing
+	// an idempotency key with a different command payload).
+	ErrConflict = fabriqerr.ErrConflict
+
 	// ErrProjectionLag is returned by WaitForProjection when the deadline
 	// expires before the projection catches up to the requested version.
 	ErrProjectionLag = fabriqerr.ErrProjectionLag

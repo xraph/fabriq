@@ -106,6 +106,16 @@ func lookupIdempotency(ctx context.Context, runner rawRunner, key string) (comma
 	if err != nil {
 		return command.IdempotencyRecord{}, false, err
 	}
+	// Serialize concurrent transactions sharing (tenant_id, key) before the
+	// lookup SELECT so retries wait and replay cleanly instead of racing on
+	// the primary key with SQLSTATE 23505 (matches lockAggregate in retention.go).
+	lockKey, merr := json.Marshal([]string{"idempotency", tid, key})
+	if merr != nil {
+		return command.IdempotencyRecord{}, false, merr
+	}
+	if lerr := runner.exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, []any{string(lockKey)}); lerr != nil {
+		return command.IdempotencyRecord{}, false, fmt.Errorf("fabriq: lock idempotency %q: %w", key, lerr)
+	}
 	const sql = `SELECT key, payload_hash, agg_id, version, event_id, bookmark
 		FROM fabriq_command_idempotency
 		WHERE tenant_id = $1 AND key = $2`

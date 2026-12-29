@@ -76,10 +76,12 @@ func TestPatchIdempotency_FakeRunnerRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var calls []string
 	var lastSQL string
 	var lastArgs []any
 	runner := fakeRawRunner{
 		scanFn: func(_ context.Context, sql string, args []any, dest any) error {
+			calls = append(calls, "scan:"+sql)
 			lastSQL = sql
 			lastArgs = args
 			rows, ok := dest.(*[]idempotencyRow)
@@ -97,6 +99,7 @@ func TestPatchIdempotency_FakeRunnerRoundTrip(t *testing.T) {
 			return nil
 		},
 		execFn: func(_ context.Context, sql string, args []any) error {
+			calls = append(calls, "exec:"+sql)
 			lastSQL = sql
 			lastArgs = args
 			return nil
@@ -106,6 +109,9 @@ func TestPatchIdempotency_FakeRunnerRoundTrip(t *testing.T) {
 	rec, found, err := lookupIdempotency(ctx, runner, "k1")
 	if err != nil || !found {
 		t.Fatalf("lookupIdempotency = (%+v, %v, %v)", rec, found, err)
+	}
+	if len(calls) != 2 || !strings.Contains(calls[0], "pg_advisory_xact_lock(hashtextextended($1, 0))") || !strings.Contains(calls[1], "fabriq_command_idempotency") {
+		t.Fatalf("expected advisory lock before lookup SELECT, got calls=%v", calls)
 	}
 	if rec.PayloadHash != "hash-abc" || rec.Result.AggID != "agg-1" || rec.Result.Version != 2 || rec.Result.Bookmark != "bm-1" {
 		t.Fatalf("unexpected record: %+v", rec)

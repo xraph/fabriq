@@ -381,4 +381,24 @@ func TestDistillHandler_SkipsWhenChangedFieldsMissSourceAndScopeFields(t *testin
 	if dirtyCount != 1 {
 		t.Fatalf("expected scope-field patch to schedule distill, got %d dirty entries", dirtyCount)
 	}
+
+	// Deleted events must never be skipped even if ChangedFields is disjoint.
+	envDel := env
+	envDel.Type = "note.deleted"
+	envDel.ChangedFields = []string{"unrelated"}
+	if err := handle("s-del", envDel); err != nil {
+		t.Fatalf("handle deleted event: %v", err)
+	}
+	sw.mu.Lock()
+	dirtyCount = len(sw.dirty["acme"])
+	if tm := sw.timers["acme"]; tm != nil {
+		tm.Stop()
+	}
+	delete(sw.dirty, "acme")
+	delete(sw.timers, "acme")
+	delete(sw.deadline, "acme")
+	sw.mu.Unlock()
+	if dirtyCount != 1 {
+		t.Fatalf("expected deleted event to schedule distill even with disjoint ChangedFields, got %d dirty entries", dirtyCount)
+	}
 }
