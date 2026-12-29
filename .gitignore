@@ -22,3 +22,7 @@ config.local.yaml
 
 # fabriqserver compiled binary (go build in remote/grpc/cmd/fabriqserver)
 /remote/grpc/cmd/fabriqserver/fabriqserver
+
+# local parallel agent worktrees
+/.worktrees/
+/.claude/
