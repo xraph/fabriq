@@ -7,6 +7,7 @@
 //	fabriq dev                    local single-DSN worker + admin API (Postgres-native planes)
 //	fabriq migrate up|down|status grove migrations (advisory-locked)
 //	fabriq inspect registry|state dump entity specs / projection state
+//	fabriq schema diff|gen        diff specs vs Postgres / generate typed helpers
 //	fabriq rebuild                blue-green projection rebuild
 //	fabriq reconcile              drift reconciliation
 //	fabriq analytics backfill     replay tenant snapshots into the analytics sink

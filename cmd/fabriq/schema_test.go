@@ -75,18 +75,41 @@ func TestSchemaDiff_InSyncAndDriftAndEmit(t *testing.T) {
 	})
 
 	t.Run("breaking drift exits 3 and emits migration", func(t *testing.T) {
-		stubSnapshot(t, schemadiff.ActualSchema{}, nil)
+		stubSnapshot(t, schemadiff.ActualSchema{
+			Tables: []schemadiff.Table{
+				{Name: "fabriq_outbox"},
+				{Name: "grove_migrations"},
+			},
+		}, nil)
 		migPath := filepath.Join(t.TempDir(), "0041_diff.go")
 		code, out := runSchema(t, "diff", "--dsn", "postgres://x", "--fail-on", "safe", "--emit-migration", migPath, "--migration-version", "202612290041", "--migration-name", "init_diff")
 		if code != exitSchemaDrift {
 			t.Fatalf("exit code = %d, want %d (out: %s)", code, exitSchemaDrift, out)
 		}
+		if !strings.Contains(out, "wrote "+migPath) {
+			t.Fatalf("expected wrote confirmation in output:\n%s", out)
+		}
 		data, err := os.ReadFile(migPath)
 		if err != nil {
 			t.Fatalf("read emitted migration: %v", err)
 		}
-		if !strings.Contains(string(data), "CREATE TABLE IF NOT EXISTS assets") {
-			t.Fatalf("emitted migration missing assets table:\n%s", data)
+		text := string(data)
+		for _, want := range []string{
+			"CREATE TABLE IF NOT EXISTS assets",
+			"CREATE TABLE IF NOT EXISTS fabriq_fs_nodes",
+			"CREATE TABLE IF NOT EXISTS fabriq_blob_objects",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("emitted migration missing %q:\n%s", want, text)
+			}
+		}
+		for _, unwanted := range []string{
+			"DROP TABLE IF EXISTS fabriq_outbox",
+			"DROP TABLE IF EXISTS grove_migrations",
+		} {
+			if strings.Contains(text, unwanted) {
+				t.Fatalf("emitted migration must ignore extra infra table (%s):\n%s", unwanted, text)
+			}
 		}
 	})
 
@@ -132,8 +155,24 @@ func TestSchemaGen_StdoutAndFile(t *testing.T) {
 		if !strings.Contains(out, "package genpkg") || !strings.Contains(out, "AssetFields") {
 			t.Fatalf("unexpected generated stdout:\n%s", out)
 		}
+		if !strings.Contains(out, `"github.com/xraph/fabriq/domain"`) || !strings.Contains(out, "payload *domain.Asset") {
+			t.Fatalf("expected *domain.Asset with domain import:\n%s", out)
+		}
 		if strings.Contains(out, "SiteFields") {
 			t.Fatalf("filter failed; SiteFields present:\n%s", out)
+		}
+	})
+
+	t.Run("same package-path omits domain import", func(t *testing.T) {
+		code, out := runSchema(t, "gen", "--package", "domain", "--package-path", "github.com/xraph/fabriq/domain", "--entities", "asset")
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (out: %s)", code, out)
+		}
+		if !strings.Contains(out, "payload *Asset") {
+			t.Fatalf("expected unqualified *Asset payload:\n%s", out)
+		}
+		if strings.Contains(out, `"github.com/xraph/fabriq/domain"`) {
+			t.Fatalf("must not self-import domain package:\n%s", out)
 		}
 	})
 

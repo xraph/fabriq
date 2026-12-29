@@ -92,22 +92,24 @@ func TestSnapshotSchema_ReadsTablesColumnsIndexesAndRLS(t *testing.T) {
 				}, nil
 			case strings.Contains(query, "FROM information_schema.columns"):
 				return &fakeRows{
-					cols: []string{"table_name", "column_name", "data_type", "is_nullable", "column_default"},
+					cols: []string{"table_name", "column_name", "data_type", "udt_name", "is_nullable", "column_default"},
 					data: [][]any{
-						{"items", "id", "text", "NO", nil},
-						{"items", "tenant_id", "text", "NO", nil},
-						{"items", "scope_id", "text", "YES", nil},
-						{"items", "version", "bigint", "NO", nil},
-						{"items", "name", "text", "NO", "''::text"},
+						{"items", "id", "text", "text", "NO", nil},
+						{"items", "tenant_id", "text", "text", "NO", nil},
+						{"items", "scope_id", "text", "text", "YES", nil},
+						{"items", "version", "bigint", "int8", "NO", nil},
+						{"items", "name", "text", "text", "NO", "''::text"},
+						{"items", "tags", "ARRAY", "_text", "YES", nil},
+						{"items", "embedding", "USER-DEFINED", "vector", "YES", nil},
 					},
 				}, nil
 			case strings.Contains(query, "FROM pg_indexes"):
 				return &fakeRows{
-					cols: []string{"tablename", "indexname", "indexdef"},
+					cols: []string{"tablename", "indexname", "indexdef", "indisprimary"},
 					data: [][]any{
-						{"items", "items_pkey", "CREATE UNIQUE INDEX items_pkey ON public.items USING btree (id)"},
-						{"items", "items_tenant_idx", "CREATE INDEX items_tenant_idx ON public.items USING btree (tenant_id)"},
-						{"items", "items_name_uniq", "CREATE UNIQUE INDEX items_name_uniq ON public.items USING btree (tenant_id, name) WHERE (scope_id IS NULL)"},
+						{"items", "items_custom_pk", "CREATE UNIQUE INDEX items_custom_pk ON public.items USING btree (id)", true},
+						{"items", "items_tenant_idx", "CREATE INDEX items_tenant_idx ON public.items USING btree (tenant_id)", false},
+						{"items", "items_name_uniq", "CREATE UNIQUE INDEX items_name_uniq ON public.items USING btree (tenant_id, name) WHERE (scope_id IS NULL)", false},
 					},
 				}, nil
 			case strings.Contains(query, "FROM pg_policies"):
@@ -142,8 +144,8 @@ func TestSnapshotSchema_ReadsTablesColumnsIndexesAndRLS(t *testing.T) {
 	if len(tbl.PrimaryKey) != 1 || tbl.PrimaryKey[0] != "id" {
 		t.Fatalf("unexpected primary key: %+v", tbl.PrimaryKey)
 	}
-	if len(tbl.Columns) != 5 {
-		t.Fatalf("got %d columns, want 5", len(tbl.Columns))
+	if len(tbl.Columns) != 7 {
+		t.Fatalf("got %d columns, want 7", len(tbl.Columns))
 	}
 	if tbl.Columns[0].Type != "TEXT" || !tbl.Columns[0].IsPK || !tbl.Columns[0].NotNull {
 		t.Fatalf("unexpected id column: %+v", tbl.Columns[0])
@@ -151,14 +153,20 @@ func TestSnapshotSchema_ReadsTablesColumnsIndexesAndRLS(t *testing.T) {
 	if tbl.Columns[3].Type != "BIGINT" || !tbl.Columns[3].NotNull {
 		t.Fatalf("unexpected version column: %+v", tbl.Columns[3])
 	}
-	if tbl.Columns[4].Default != "''::text" {
-		t.Fatalf("unexpected name default: %q", tbl.Columns[4].Default)
+	if tbl.Columns[4].Default != "''" {
+		t.Fatalf("unexpected normalized name default: %q", tbl.Columns[4].Default)
+	}
+	if tbl.Columns[5].Type != "TEXT[]" {
+		t.Fatalf("expected ARRAY _text -> TEXT[], got %q", tbl.Columns[5].Type)
+	}
+	if tbl.Columns[6].Type != "VECTOR" {
+		t.Fatalf("expected USER-DEFINED vector -> VECTOR, got %q", tbl.Columns[6].Type)
 	}
 	if len(tbl.Indexes) != 2 {
 		t.Fatalf("expected 2 non-pk indexes, got %+v", tbl.Indexes)
 	}
 	uniq := tbl.Indexes[0]
-	if uniq.Name != "items_name_uniq" || !uniq.Unique || strings.Join(uniq.Columns, ",") != "tenant_id,name" || uniq.Where != "(scope_id IS NULL)" {
+	if uniq.Name != "items_name_uniq" || !uniq.Unique || strings.Join(uniq.Columns, ",") != "tenant_id,name" || uniq.Where != "scope_id IS NULL" {
 		t.Fatalf("unexpected unique index: %+v", uniq)
 	}
 	if len(tbl.RLSPolicies) != 1 || tbl.RLSPolicies[0].Name != "tenant_isolation" {
@@ -173,9 +181,32 @@ func TestSnapshotSchema_ReadsTablesColumnsIndexesAndRLS(t *testing.T) {
 		t.Fatalf("FromRegistry: %v", err)
 	}
 	plan := schemadiff.Diff(desired, got)
-	// Only expected diffs: items_name_uniq extra index and name default drift.
-	if plan.HasBreaking() {
-		t.Fatalf("unexpected breaking drift: %+v", plan.Changes)
+	wantChanges := map[string]schemadiff.Safety{
+		"drop_column:items:embedding":           schemadiff.SafetyBreaking,
+		"drop_column:items:tags":                schemadiff.SafetyBreaking,
+		"drop_default:items:name":               schemadiff.SafetyWarning,
+		"drop_index:items:items_name_uniq":      schemadiff.SafetyWarning,
+		"add_rls_policy:items:tenant_isolation": schemadiff.SafetyWarning,
+	}
+	if len(plan.Changes) != len(wantChanges) {
+		t.Fatalf("got %d changes (%+v), want %d", len(plan.Changes), plan.Changes, len(wantChanges))
+	}
+	for _, c := range plan.Changes {
+		target := c.Column
+		if target == "" {
+			target = c.Index
+		}
+		if target == "" {
+			target = c.Policy
+		}
+		key := string(c.Kind) + ":" + c.Table + ":" + target
+		wantSafety, ok := wantChanges[key]
+		if !ok || c.Safety != wantSafety {
+			t.Errorf("unexpected change %q (safety %s): %+v", key, c.Safety, c)
+		}
+		if c.Kind == schemadiff.ChangeAddRLSPolicy && (c.NewPolicy == nil || !strings.Contains(c.NewPolicy.Using, "app.scope_id")) {
+			t.Errorf("expected scope-aware policy upgrade, got %+v", c.NewPolicy)
+		}
 	}
 }
 

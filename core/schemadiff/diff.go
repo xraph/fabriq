@@ -3,12 +3,17 @@ package schemadiff
 import (
 	"slices"
 	"sort"
+	"strings"
 )
 
 // DiffOptions customizes how Diff compares desired and actual schemas.
 type DiffOptions struct {
 	// IgnoreTable skips a table completely (on both sides) when it returns true.
 	IgnoreTable func(name string) bool
+	// IgnoreExtraTable skips a table only when it is absent from desired and
+	// present in actual (e.g. infra tables like fabriq_outbox that must not
+	// suppress desired entity tables sharing the fabriq_ prefix).
+	IgnoreExtraTable func(name string) bool
 }
 
 // Diff compares desired against actual and returns a classified, deterministic Plan.
@@ -37,6 +42,9 @@ func DiffWithOptions(desired DesiredSchema, actual ActualSchema, opts DiffOption
 			cp := want
 			add(Change{Kind: ChangeAddTable, Table: name, NewTable: &cp})
 		case !inWant && inHave:
+			if opts.IgnoreExtraTable != nil && opts.IgnoreExtraTable(name) {
+				continue
+			}
 			add(Change{Kind: ChangeDropTable, Table: name})
 		default:
 			diffTable(want, have, add)
@@ -126,7 +134,7 @@ func diffIndexes(table string, wantIdxs, haveIdxs []Index, add func(Change)) {
 		case !inWant && inHave:
 			add(Change{Kind: ChangeDropIndex, Table: table, Index: name})
 		default:
-			if wi.Unique != hi.Unique || !slices.Equal(wi.Columns, hi.Columns) || wi.Where != hi.Where {
+			if wi.Unique != hi.Unique || !slices.Equal(wi.Columns, hi.Columns) || NormalizePredicate(wi.Where) != NormalizePredicate(hi.Where) {
 				cp := wi
 				add(Change{Kind: ChangeDropIndex, Table: table, Index: name})
 				add(Change{Kind: ChangeAddIndex, Table: table, Index: name, NewIndex: &cp})
@@ -152,13 +160,16 @@ func diffRLS(want, have Table, add func(Change)) {
 	}
 	for _, name := range sortedUnionKeys(wantPol, havePol) {
 		wp, inWant := wantPol[name]
-		_, inHave := havePol[name]
+		hp, inHave := havePol[name]
 		switch {
 		case inWant && !inHave:
 			cp := wp
 			add(Change{Kind: ChangeAddRLSPolicy, Table: want.Name, Policy: name, NewPolicy: &cp})
 		case !inWant && inHave:
 			add(Change{Kind: ChangeDropRLSPolicy, Table: want.Name, Policy: name})
+		case inWant && inHave && strings.Contains(wp.Using, "app.scope_id") && hp.Using != "" && !strings.Contains(hp.Using, "app.scope_id"):
+			cp := wp
+			add(Change{Kind: ChangeAddRLSPolicy, Table: want.Name, Policy: name, NewPolicy: &cp})
 		}
 	}
 }
