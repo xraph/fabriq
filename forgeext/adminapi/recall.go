@@ -43,6 +43,9 @@ type recallRequest struct {
 	// Hops is the graph-expansion depth for the graph channel. Defaults to the
 	// Toolkit's own default (1) when omitted or non-positive.
 	Hops int `json:"hops,omitempty"`
+	// Explain opts into returning per-item RRF channel scores, graph
+	// provenance, pruning reasons, and per-channel latency diagnostics.
+	Explain bool `json:"explain,omitempty"`
 }
 
 // recallItem is one hydrated, fused row in the recall response. It is a stable
@@ -51,12 +54,13 @@ type recallRequest struct {
 // the row fields directly. Source lists the channels that contributed the row
 // to the fusion ("vector", "search", "graph").
 type recallItem struct {
-	Entity string          `json:"entity"`
-	ID     string          `json:"id"`
-	Row    json.RawMessage `json:"row"`
-	Score  float64         `json:"score"`
-	Source []string        `json:"source"`
-	Tokens int             `json:"tokens"`
+	Entity  string                 `json:"entity"`
+	ID      string                 `json:"id"`
+	Row     json.RawMessage        `json:"row"`
+	Score   float64                `json:"score"`
+	Source  []string               `json:"source"`
+	Tokens  int                    `json:"tokens"`
+	Explain *agent.ItemExplanation `json:"explain,omitempty"`
 }
 
 // recallResponse is the payload for POST {BasePath}/recall: the token-budgeted,
@@ -65,10 +69,11 @@ type recallItem struct {
 // carries per-channel degradation notes (e.g. a skipped channel) from the
 // lenient recall pipeline.
 type recallResponse struct {
-	Items    []recallItem `json:"items"`
-	Omitted  int          `json:"omitted"`
-	Tokens   int          `json:"tokens"`
-	Warnings []string     `json:"warnings"`
+	Items       []recallItem             `json:"items"`
+	Omitted     int                      `json:"omitted"`
+	Tokens      int                      `json:"tokens"`
+	Warnings    []string                 `json:"warnings"`
+	Explanation *agent.RecallExplanation `json:"explanation,omitempty"`
 }
 
 // registerRecallRoutes wires the hybrid-recall route onto the given router. It
@@ -216,6 +221,7 @@ func (c *adminController) handleRecall(ctx forge.Context) error {
 		Budget:   budget,
 		K:        k,
 		Hops:     body.Hops,
+		Explain:  body.Explain,
 	})
 	if recallErr != nil {
 		return renderError(ctx, recallErr)
@@ -229,12 +235,13 @@ func (c *adminController) handleRecall(ctx forge.Context) error {
 			src = []string{}
 		}
 		items = append(items, recallItem{
-			Entity: it.Entity,
-			ID:     it.ID,
-			Row:    it.Row,
-			Score:  it.Score,
-			Source: src,
-			Tokens: it.Tokens,
+			Entity:  it.Entity,
+			ID:      it.ID,
+			Row:     it.Row,
+			Score:   it.Score,
+			Source:  src,
+			Tokens:  it.Tokens,
+			Explain: it.Explain,
 		})
 	}
 	warnings := pack.Warnings
@@ -242,9 +249,10 @@ func (c *adminController) handleRecall(ctx forge.Context) error {
 		warnings = []string{}
 	}
 	return ctx.JSON(http.StatusOK, recallResponse{
-		Items:    items,
-		Omitted:  pack.Omitted,
-		Tokens:   pack.Tokens,
-		Warnings: warnings,
+		Items:       items,
+		Omitted:     pack.Omitted,
+		Tokens:      pack.Tokens,
+		Warnings:    warnings,
+		Explanation: pack.Explanation,
 	})
 }

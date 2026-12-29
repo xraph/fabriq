@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -27,6 +28,9 @@ type RecallRequest struct {
 	// (the zero value) defers to Config.Altitude, which itself defaults to
 	// AltAuto: the budget then decides between entities and the tenant digest.
 	Altitude Altitude `json:"altitude,omitempty"`
+	// Explain opts into populating ContextPack.Explanation and per-item RRF
+	// channel score breakdowns, graph provenance, pruning reasons, and latencies.
+	Explain bool `json:"explain,omitempty"`
 }
 
 // Recall runs the auto-context pipeline: build per-channel ranked candidates
@@ -69,20 +73,40 @@ func (t *Toolkit) recall(ctx context.Context, req RecallRequest) (ContextPack, e
 	}
 
 	var warnings []string
+	var explanation *RecallExplanation
+	if req.Explain {
+		explanation = &RecallExplanation{
+			RRFK:     rrfK,
+			Channels: make([]ChannelLatency, 0, 4),
+		}
+	}
 	channels := map[string][]ref{}
 
+	var start time.Time
+	if req.Explain {
+		start = time.Now()
+	}
 	vrefs, vw, err := t.vectorChannel(ctx, req, k)
 	if err != nil {
 		return ContextPack{}, err
+	}
+	if req.Explain {
+		explanation.Channels = append(explanation.Channels, channelLatency("vector", time.Since(start), len(vrefs), t.emb == nil, vw))
 	}
 	warnings = append(warnings, vw...)
 	if vrefs != nil {
 		channels["vector"] = vrefs
 	}
 
+	if req.Explain {
+		start = time.Now()
+	}
 	srefs, sw, err := t.searchChannel(ctx, req, k)
 	if err != nil {
 		return ContextPack{}, err
+	}
+	if req.Explain {
+		explanation.Channels = append(explanation.Channels, channelLatency("search", time.Since(start), len(srefs), false, sw))
 	}
 	warnings = append(warnings, sw...)
 	if srefs != nil {
@@ -90,37 +114,63 @@ func (t *Toolkit) recall(ctx context.Context, req RecallRequest) (ContextPack, e
 	}
 
 	// Pre-fuse the discovery channels to pick the highest-ranked seeds to expand.
-	seeds := topSeeds(fuse(channels, t.cfg.ChannelWeights), t.cfg.GraphSeeds)
+	preFused := fuse(channels, t.cfg.ChannelWeights)
+	seeds := topSeeds(preFused, t.cfg.GraphSeeds)
+	if req.Explain && len(seeds) > 0 {
+		explanation.Seeds = make([]SeedRef, len(seeds))
+		for i := range seeds {
+			explanation.Seeds[i] = SeedRef{
+				Entity: preFused[i].Entity,
+				ID:     preFused[i].ID,
+				Score:  preFused[i].score,
+			}
+		}
+	}
 
-	grefs, gw, err := t.graphChannel(ctx, seeds, req)
+	if req.Explain {
+		start = time.Now()
+	}
+	grefs, graphProv, gw, err := t.graphChannelDetailed(ctx, seeds, req, req.Explain)
 	if err != nil {
 		return ContextPack{}, err
+	}
+	if req.Explain {
+		explanation.Channels = append(explanation.Channels, channelLatency("graph", time.Since(start), len(grefs), len(seeds) == 0, gw))
 	}
 	warnings = append(warnings, gw...)
 	if grefs != nil {
 		channels["graph"] = grefs
 	}
 
-	fused := fuse(channels, t.cfg.ChannelWeights)
+	fused := fuseDetailed(channels, t.cfg.ChannelWeights, req.Explain)
 
 	// Hydrate every fused ref from the relational source of truth, batched per entity.
+	if req.Explain {
+		start = time.Now()
+	}
 	byEntity := map[string][]string{}
 	for _, sr := range fused {
 		byEntity[sr.Entity] = append(byEntity[sr.Entity], sr.ID)
 	}
 	rows := map[ref]json.RawMessage{}
+	var hw []string
 	for ent, ids := range byEntity {
 		hydrated, herr := t.hydrateWhere(ctx, ent, ids, req.Filters)
 		if herr != nil {
 			if t.cfg.Strict {
 				return ContextPack{}, fmt.Errorf("agent: hydrate %q: %w", ent, herr)
 			}
-			warnings = append(warnings, fmt.Sprintf("hydrate failed for %q: %v", ent, herr))
+			msg := fmt.Sprintf("hydrate failed for %q: %v", ent, herr)
+			warnings = append(warnings, msg)
+			hw = append(hw, msg)
 			continue
 		}
 		for id, raw := range hydrated {
 			rows[ref{Entity: ent, ID: id}] = raw
 		}
+	}
+	if req.Explain {
+		explanation.Channels = append(explanation.Channels, channelLatency("hydrate", time.Since(start), len(rows), false, hw))
 	}
 
 	// Assemble in fused order, dropping refs that did not hydrate.
@@ -130,14 +180,22 @@ func (t *Toolkit) recall(ctx context.Context, req RecallRequest) (ContextPack, e
 		if !ok {
 			continue
 		}
-		items = append(items, ContextItem{
+		it := ContextItem{
 			Entity: sr.Entity,
 			ID:     sr.ID,
 			Row:    raw,
 			Score:  sr.score,
 			Source: sr.sources,
 			Tokens: t.cfg.Tokenizer(raw),
-		})
+		}
+		if req.Explain {
+			it.Explain = &ItemExplanation{
+				TotalScore: sr.score,
+				Channels:   sr.channels,
+				GraphPaths: graphProv[sr.ref],
+			}
+		}
+		items = append(items, it)
 	}
 
 	// Cluster-coverage support: if digests are present and any is a cluster, load
@@ -158,7 +216,7 @@ func (t *Toolkit) recall(ctx context.Context, req RecallRequest) (ContextPack, e
 				if isDigest(items[i].Entity) {
 					continue
 				}
-				if row, found, err := t.getDigestRow(ctx, L0ID(items[i].Entity, items[i].ID)); err == nil && found {
+				if row, found, derr := t.getDigestRow(ctx, L0ID(items[i].Entity, items[i].ID)); derr == nil && found {
 					items[i].Bucket = parseSemOrZero(row.SemHash)
 					items[i].BucketSet = true
 				}
@@ -184,10 +242,36 @@ func (t *Toolkit) recall(ctx context.Context, req RecallRequest) (ContextPack, e
 			backboneTokens += it.Tokens
 		}
 	}
-	items = dedupeByAltitude(items, resolveAltitude(alt, entityTokens, backboneTokens, req.Budget))
+	resolvedAlt := resolveAltitude(alt, entityTokens, backboneTokens, req.Budget)
+	var pruned []PrunedItem
+	items, pruned = dedupeByAltitudeWithPruning(items, resolvedAlt, req.Explain)
 
 	kept, omitted, used := pack(items, req.Budget)
-	return ContextPack{Items: kept, Omitted: omitted, Tokens: used, Warnings: warnings}, nil
+	if req.Explain {
+		explanation.Altitude = AltitudeDecision{
+			Requested:      altitudeName(alt),
+			Resolved:       altitudeName(resolvedAlt),
+			EntityTokens:   entityTokens,
+			BackboneTokens: backboneTokens,
+			Budget:         req.Budget,
+		}
+		explanation.Budget = BudgetSummary{
+			Budget:      req.Budget,
+			UsedTokens:  used,
+			KeptItems:   len(kept),
+			BudgetDrops: omitted,
+		}
+		explanation.PrunedItems = append(explanation.PrunedItems, pruned...)
+		for i := len(kept); i < len(items); i++ {
+			explanation.PrunedItems = append(explanation.PrunedItems, PrunedItem{
+				Entity: items[i].Entity,
+				ID:     items[i].ID,
+				Reason: "budget",
+				Tokens: items[i].Tokens,
+			})
+		}
+	}
+	return ContextPack{Items: kept, Omitted: omitted, Tokens: used, Warnings: warnings, Explanation: explanation}, nil
 }
 
 // vectorChannel embeds the query and runs nearest-neighbour per entity. Returns
