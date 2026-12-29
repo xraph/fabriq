@@ -326,3 +326,51 @@ func TestRepoPreloadRows(t *testing.T) {
 		t.Fatalf("calls = %+v, want 1 site call", rel.calls)
 	}
 }
+
+type preloadNode struct {
+	grove.BaseModel `grove:"table:nodes"`
+
+	ID       string `grove:"id,pk" json:"id"`
+	TenantID string `grove:"tenant_id,notnull" json:"tenant_id"`
+	Version  int64  `grove:"version,notnull" json:"version"`
+	ParentID string `grove:"parent_id" json:"parent_id"`
+	Label    string `grove:"label" json:"label"`
+}
+
+func TestPreloadSelfEdgeAndValueSlice(t *testing.T) {
+	ctx := tenant.MustWithTenant(context.Background(), "acme")
+	reg := registry.New()
+	reg.MustRegister(registry.EntitySpec{
+		Name:      "node",
+		Kind:      registry.KindAggregate,
+		Model:     (*preloadNode)(nil),
+		GraphNode: "Node",
+		Edges: []registry.EdgeSpec{
+			{Field: "parent_id", Rel: "CHILD_OF", Target: "node"},
+		},
+	})
+	rel := &recordingRelational{
+		records: map[string]map[string]any{
+			"node": {
+				"root": &preloadNode{ID: "root", TenantID: "acme", Version: 1, Label: "Root"},
+			},
+		},
+	}
+
+	// Pass a value slice ([]preloadNode) rather than pointer slice ([]*preloadNode).
+	children := []preloadNode{
+		{ID: "c1", TenantID: "acme", Version: 1, ParentID: "root", Label: "Child 1"},
+		{ID: "c2", TenantID: "acme", Version: 1, ParentID: "root", Label: "Child 2"},
+	}
+	loaded, err := query.Preload(ctx, reg, rel, "node", children, "CHILD_OF")
+	if err != nil {
+		t.Fatalf("Preload self-edge value slice: %v", err)
+	}
+	if len(rel.calls) != 1 || rel.calls[0].entity != "node" || !reflect.DeepEqual(rel.calls[0].ids, []string{"root"}) {
+		t.Fatalf("calls = %+v, want single deduplicated node [root] call", rel.calls)
+	}
+	parent, ok := query.PreloadAs[preloadNode](loaded, "CHILD_OF", "root")
+	if !ok || parent.Label != "Root" {
+		t.Fatalf("PreloadAs(CHILD_OF, root) = (%+v, %v), want Root", parent, ok)
+	}
+}
