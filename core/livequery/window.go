@@ -20,6 +20,7 @@ type Window struct {
 	rows     []Row
 	complete bool
 	refill   Refiller
+	refilled []Row
 }
 
 // NewWindow seeds a window from a snapshot prefix (visible+cushion already
@@ -164,6 +165,9 @@ func (w *Window) reposition(ctx context.Context, old int, ch Change) []LiveDelta
 		}
 	case !oldVisible && newVisible:
 		deltas = append(deltas, w.delta(OpEnter, r, -1, pos))
+		if len(w.rows) > w.n {
+			deltas = append(deltas, w.delta(OpLeave, w.rows[w.n], w.n, -1))
+		}
 	}
 	w.trimTail()
 	w.maybeRefill(ctx)
@@ -200,7 +204,22 @@ func (w *Window) maybeRefill(ctx context.Context) {
 	if len(more) < need {
 		w.complete = true
 	}
-	w.rows = append(w.rows, more...)
+	for _, r := range more {
+		if w.indexOf(r.AggID) >= 0 {
+			continue
+		}
+		w.rows = append(w.rows, r)
+		w.refilled = append(w.refilled, r)
+	}
+}
+
+func (w *Window) drainRefilled() []Row {
+	if len(w.refilled) == 0 {
+		return nil
+	}
+	out := w.refilled
+	w.refilled = nil
+	return out
 }
 
 // fieldChanges is the per-field delta between the row the client holds and the

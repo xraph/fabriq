@@ -116,6 +116,12 @@ func (v *view) applyReady(p *partition, ch Change) {
 		deltas = v.applyStreamed(ch)
 	} else {
 		deltas = v.win.Apply(p.feedCtx, ch)
+		for _, r := range v.win.drainRefilled() {
+			p.setMember(v, r.AggID, true)
+			if r.Version > v.seen[r.AggID] {
+				v.seen[r.AggID] = r.Version
+			}
+		}
 	}
 	after := v.contains(ch.AggID)
 	if after != before {

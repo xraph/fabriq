@@ -66,9 +66,9 @@ func topSeeds(fused []scoredRef, n int) []ref {
 // graphChannel expands the given seeds one hop (or Hops hops) along each seed
 // entity's declared edges (forward) and, when cfg.GraphReverse is set, along
 // edges that point at the seed entity (reverse). Neighbours are deduped.
-func (t *Toolkit) graphChannel(ctx context.Context, seeds []ref, req RecallRequest) ([]ref, []string, error) {
+func (t *Toolkit) graphChannelDetailed(ctx context.Context, seeds []ref, req RecallRequest, explain bool) (refs []ref, prov map[ref][]GraphProvenance, warnings []string, err error) {
 	if len(seeds) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	hops := req.Hops
 	if hops <= 0 {
@@ -80,12 +80,22 @@ func (t *Toolkit) graphChannel(ctx context.Context, seeds []ref, req RecallReque
 	}
 
 	seen := map[ref]struct{}{}
-	var refs []ref
-	var warnings []string
+	if explain {
+		prov = map[ref][]GraphProvenance{}
+	}
 
-	add := func(entity string, ids []string) {
+	add := func(seed ref, rel, direction, entity string, ids []string) {
 		for _, id := range ids {
 			nr := ref{Entity: entity, ID: id}
+			if explain {
+				prov[nr] = append(prov[nr], GraphProvenance{
+					SeedEntity: seed.Entity,
+					SeedID:     seed.ID,
+					Rel:        rel,
+					Direction:  direction,
+					Hops:       hops,
+				})
+			}
 			if _, ok := seen[nr]; ok {
 				continue
 			}
@@ -96,19 +106,21 @@ func (t *Toolkit) graphChannel(ctx context.Context, seeds []ref, req RecallReque
 
 	expand := func(seed ref, seedLabel, rel, targetLabel, targetEntity string, reverse bool) error {
 		cypher := expansionCypher(seedLabel, rel, targetLabel, hops, reverse)
+		direction := "out"
+		arrow := "->"
+		if reverse {
+			direction = "in"
+			arrow = "<-"
+		}
 		var ids []string
 		if err := t.fab.Graph().Query(ctx, cypher, map[string]any{"id": seed.ID}, &ids); err != nil {
 			if t.cfg.Strict {
-				dir := "->"
-				if reverse {
-					dir = "<-"
-				}
-				return fmt.Errorf("agent: graph expand %s-[:%s]%s%s: %w", seedLabel, rel, dir, targetLabel, err)
+				return fmt.Errorf("agent: graph expand %s-[:%s]%s%s: %w", seedLabel, rel, arrow, targetLabel, err)
 			}
 			warnings = append(warnings, fmt.Sprintf("graph channel failed for %s-[:%s]: %v", seed.Entity, rel, err))
 			return nil
 		}
-		add(targetEntity, ids)
+		add(seed, rel, direction, targetEntity, ids)
 		return nil
 	}
 
@@ -124,7 +136,7 @@ func (t *Toolkit) graphChannel(ctx context.Context, seeds []ref, req RecallReque
 				continue
 			}
 			if err := expand(seed, ent.Spec.GraphNode, edge.Rel, target.Spec.GraphNode, edge.Target, false); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		// reverse: edges pointing at this entity (opt-in)
@@ -134,9 +146,9 @@ func (t *Toolkit) graphChannel(ctx context.Context, seeds []ref, req RecallReque
 				continue
 			}
 			if err := expand(seed, ent.Spec.GraphNode, re.Rel, src.Spec.GraphNode, re.Source, true); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 	}
-	return refs, warnings, nil
+	return refs, prov, warnings, nil
 }
