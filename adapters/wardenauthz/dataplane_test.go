@@ -303,6 +303,7 @@ func TestDataPlane_AttributeFilterAndScopeAndWrite(t *testing.T) {
 	mustGrantRole(t, ctx, ms, "operator", "carol",
 		permission.Permission{Name: "asset:read", Resource: "asset", Action: "read"},
 		permission.Permission{Name: "asset:create", Resource: "asset", Action: "create"},
+		permission.Permission{Name: "asset:delete", Resource: "asset", Action: "delete"},
 	)
 
 	sctx := tenant.MustWithScope(ctx, "proj-1")
@@ -314,7 +315,7 @@ func TestDataPlane_AttributeFilterAndScopeAndWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Missing required subject attribute fails closed.
+	// Missing required subject attribute fails closed on read and delete writes.
 	dpMissing := wardenauthz.NewDataPlane(eng,
 		wardenauthz.WithRegistry(reg),
 		wardenauthz.WithAttributeFilter("site_id", "site_id"),
@@ -322,6 +323,9 @@ func TestDataPlane_AttributeFilterAndScopeAndWrite(t *testing.T) {
 	)
 	if dec, rerr := dpMissing.AuthorizeRead(sctx, "asset"); rerr != nil || !dec.IsDeny() {
 		t.Fatalf("missing attribute AuthorizeRead = (%+v, %v), want deny", dec, rerr)
+	}
+	if err = dpMissing.AuthorizeWrite(sctx, command.Command{Entity: "asset", Op: command.OpDelete, AggID: "a1"}); fabriqerr.CodeOf(err) != fabriqerr.CodePermissionDenied {
+		t.Fatalf("missing attribute delete AuthorizeWrite code = %q, want permission_denied (err=%v)", fabriqerr.CodeOf(err), err)
 	}
 
 	dp := wardenauthz.NewDataPlane(eng,

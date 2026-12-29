@@ -15,6 +15,7 @@ import (
 	"github.com/xraph/fabriq/core/fabriqerr"
 	"github.com/xraph/fabriq/core/fabriqtest"
 	"github.com/xraph/fabriq/core/livequery"
+	"github.com/xraph/fabriq/core/livequery/match"
 	"github.com/xraph/fabriq/core/policy"
 	"github.com/xraph/fabriq/core/projection"
 	"github.com/xraph/fabriq/core/query"
@@ -495,6 +496,127 @@ func TestGraphEnforcement(t *testing.T) {
 	var rows []map[string]any
 	if err := wrapped.Graph().Query(ctx, "MATCH (n:Asset)-[:LOCATED_AT]->(m:Site) RETURN m.id, m.name", nil, &rows); fabriqerr.CodeOf(err) != fabriqerr.CodePermissionDenied {
 		t.Fatalf("multi-column Graph.Query code = %q, want permission_denied", fabriqerr.CodeOf(err))
+	}
+
+	// Multi-column result also fails closed when target IS AllowAll but another
+	// matched node entity carries a row filter (prevents bypassing asset policy).
+	mixedPol := stubPolicy{
+		read: func(_ context.Context, entity string) (policy.Decision, error) {
+			switch entity {
+			case "site":
+				return policy.Decision{AllowAll: true}, nil
+			case "asset":
+				return policy.Decision{Filter: query.Where{query.Eq("site_id", "s1")}}, nil
+			default:
+				return policy.Decision{DenyAll: true}, nil
+			}
+		},
+	}
+	mixedWrapped := policy.Wrap(fab, reg, mixedPol)
+	if err := mixedWrapped.Graph().Query(ctx, "MATCH (n:Asset)-[:LOCATED_AT]->(m:Site) RETURN n.id, m.id", nil, &rows); fabriqerr.CodeOf(err) != fabriqerr.CodePermissionDenied {
+		t.Fatalf("multi-column Graph.Query with filtered non-target code = %q, want permission_denied", fabriqerr.CodeOf(err))
+	}
+}
+
+type memLiveStore struct {
+	rows []livequery.Row
+}
+
+func (m *memLiveStore) Snapshot(_ context.Context, q livequery.LiveQuery, limit int) ([]livequery.Row, error) {
+	pred, err := match.Compile(q.Where)
+	if err != nil {
+		return nil, err
+	}
+	var out []livequery.Row
+	for _, r := range m.rows {
+		if !pred.Eval(r.Vals) {
+			continue
+		}
+		out = append(out, r)
+		if limit > 0 && len(out) == limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (m *memLiveStore) After(_ context.Context, _ livequery.LiveQuery, _ livequery.Cursor, _ int) ([]livequery.Row, error) {
+	return nil, nil
+}
+
+type memLiveFeed struct {
+	ch chan livequery.Change
+}
+
+func (f *memLiveFeed) Changes(_ context.Context, _ livequery.LiveQuery, _ string) (<-chan livequery.Change, func(), error) {
+	return f.ch, func() {}, nil
+}
+
+type liveFabric struct {
+	query.Fabric
+	eng *livequery.Engine
+}
+
+func (f liveFabric) LiveQuery(ctx context.Context, q livequery.LiveQuery) (livequery.Snapshot, <-chan livequery.LiveDelta, *livequery.Handle, error) {
+	return f.eng.Subscribe(ctx, q)
+}
+
+func TestWrapLiveQuerier(t *testing.T) {
+	reg, _, fab, ctx := newTestEnv(t)
+	pol := stubPolicy{
+		read: func(_ context.Context, entity string) (policy.Decision, error) {
+			if entity == "asset" {
+				return policy.Decision{Filter: query.Where{query.Eq("site_id", "s1")}}, nil
+			}
+			return policy.Decision{DenyAll: true}, nil
+		},
+	}
+
+	// A Fabric without LiveQuerier must NOT gain LiveQuerier when wrapped.
+	if _, ok := policy.Wrap(fab, reg, pol).(policy.LiveQuerier); ok {
+		t.Fatal("wrapped non-live Fabric unexpectedly implements policy.LiveQuerier")
+	}
+
+	store := &memLiveStore{
+		rows: []livequery.Row{
+			{AggID: "a1", Version: 1, Cursor: livequery.Cursor{Values: []any{"a1"}}, Raw: json.RawMessage(`{"id":"a1","site_id":"s1"}`), Vals: map[string]any{"id": "a1", "site_id": "s1"}},
+			{AggID: "a2", Version: 1, Cursor: livequery.Cursor{Values: []any{"a2"}}, Raw: json.RawMessage(`{"id":"a2","site_id":"s2"}`), Vals: map[string]any{"id": "a2", "site_id": "s2"}},
+		},
+	}
+	feed := &memLiveFeed{ch: make(chan livequery.Change, 4)}
+	eng := livequery.NewEngine(store, store, feed, livequery.EngineOptions{Buffer: 16})
+	wrapped := policy.Wrap(liveFabric{Fabric: fab, eng: eng}, reg, pol)
+
+	lqFab, ok := wrapped.(policy.LiveQuerier)
+	if !ok {
+		t.Fatal("wrapped LiveQuerier Fabric does not implement policy.LiveQuerier")
+	}
+
+	// Denied entity fails closed.
+	if _, _, _, err := lqFab.LiveQuery(ctx, livequery.LiveQuery{Entity: "site", Limit: 10}); fabriqerr.CodeOf(err) != fabriqerr.CodePermissionDenied {
+		t.Fatalf("denied entity LiveQuery code = %q, want permission_denied (err=%v)", fabriqerr.CodeOf(err), err)
+	}
+
+	// Allowed filtered entity pushes policy into both snapshot and live delta matcher.
+	snap, deltas, handle, err := lqFab.LiveQuery(ctx, livequery.LiveQuery{Entity: "asset", Limit: 10})
+	if err != nil {
+		t.Fatalf("LiveQuery failed: %v", err)
+	}
+	defer handle.Close()
+	if len(snap.Rows) != 1 || snap.Rows[0].AggID != "a1" {
+		t.Fatalf("LiveQuery snapshot = %+v, want [a1]", snap.Rows)
+	}
+
+	feed.ch <- livequery.Change{AggID: "a4", Version: 1, Vals: map[string]any{"id": "a4", "site_id": "s2"}, Raw: json.RawMessage(`{"id":"a4","site_id":"s2"}`), StreamID: "1-0", At: time.Now()}
+	feed.ch <- livequery.Change{AggID: "a3", Version: 1, Vals: map[string]any{"id": "a3", "site_id": "s1"}, Raw: json.RawMessage(`{"id":"a3","site_id":"s1"}`), StreamID: "2-0", At: time.Now()}
+
+	select {
+	case d := <-deltas:
+		if d.AggID != "a3" {
+			t.Fatalf("LiveQuery leaked delta %+v, want a3 (unauthorized a4 must be filtered)", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for authorized live delta a3")
 	}
 }
 

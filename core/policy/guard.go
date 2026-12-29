@@ -25,9 +25,19 @@ const (
 	overfetchCap        = 1000
 )
 
+// LiveQuerier is the optional maintained-result-set surface exposed by
+// *fabriq.Fabriq. When the Fabric passed to Wrap implements LiveQuerier,
+// the wrapped Fabric preserves it and enforces RowPolicy via
+// ConstrainLiveQuery before delegating.
+type LiveQuerier interface {
+	LiveQuery(ctx context.Context, q livequery.LiveQuery) (livequery.Snapshot, <-chan livequery.LiveDelta, *livequery.Handle, error)
+}
+
 // Wrap decorates f so every Exec, ExecBatch, Relational, Search, Vector, Graph,
 // and Subscribe call (and transitively agent.Toolkit.Recall) enforces pol.
-// A nil pol fails closed on every guarded operation.
+// When f also implements LiveQuerier, the returned Fabric preserves LiveQuerier
+// and pushes pol down via ConstrainLiveQuery. A nil pol fails closed on every
+// guarded operation.
 //
 // Timeseries, Spatial, Document, Blob, Analytics, and WaitForProjection are
 // delegated directly to f.
@@ -37,7 +47,7 @@ func Wrap(f query.Fabric, reg *registry.Registry, pol RowPolicy) query.Fabric {
 	}
 	p := normalizePolicy(pol)
 	rel := &guardedRelational{base: f.Relational(), reg: reg, pol: p}
-	return &guardedFabric{
+	gf := &guardedFabric{
 		base:   f,
 		reg:    reg,
 		pol:    p,
@@ -46,6 +56,23 @@ func Wrap(f query.Fabric, reg *registry.Registry, pol RowPolicy) query.Fabric {
 		vector: &guardedVector{base: f.Vector(), rel: f.Relational(), reg: reg, pol: p},
 		graph:  &guardedGraph{base: f.Graph(), rel: f.Relational(), guardedRel: rel, reg: reg, pol: p},
 	}
+	if lq, ok := f.(LiveQuerier); ok {
+		return &guardedLiveFabric{guardedFabric: gf, live: lq}
+	}
+	return gf
+}
+
+type guardedLiveFabric struct {
+	*guardedFabric
+	live LiveQuerier
+}
+
+func (f *guardedLiveFabric) LiveQuery(ctx context.Context, q livequery.LiveQuery) (livequery.Snapshot, <-chan livequery.LiveDelta, *livequery.Handle, error) {
+	constrained, err := ConstrainLiveQuery(ctx, f.pol, q)
+	if err != nil {
+		return livequery.Snapshot{}, nil, nil, err
+	}
+	return f.live.LiveQuery(ctx, constrained)
 }
 
 // ConstrainLiveQuery checks pol for q.Entity and returns a copy of q with the
@@ -561,10 +588,24 @@ type guardedGraph struct {
 }
 
 var (
-	returnAliasRe = regexp.MustCompile(`(?i)\bRETURN\s+(?:DISTINCT\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z_][A-Za-z0-9_]*)?(?:\s*(?:LIMIT|ORDER|SKIP|$))`)
-	nodePatternRe = regexp.MustCompile(`\(\s*([A-Za-z_][A-Za-z0-9_]*)?\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\{([^}]*)\})?\s*\)`)
-	idParamRe     = regexp.MustCompile(`\bid\s*:\s*(?:\$([A-Za-z_][A-Za-z0-9_]*)|'([^']*)'|"([^"]*)")`)
+	returnAliasRe  = regexp.MustCompile(`(?i)\bRETURN\s+(?:DISTINCT\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z_][A-Za-z0-9_]*)?(?:\s*(?:LIMIT|ORDER|SKIP|$))`)
+	returnClauseRe = regexp.MustCompile(`(?i)\bRETURN\s+(.*?)(?:\bORDER\b|\bLIMIT\b|\bSKIP\b|;|$)`)
+	nodePatternRe  = regexp.MustCompile(`\(\s*([A-Za-z_][A-Za-z0-9_]*)?\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\{([^}]*)\})?\s*\)`)
+	idParamRe      = regexp.MustCompile(`\bid\s*:\s*(?:\$([A-Za-z_][A-Za-z0-9_]*)|'([^']*)'|"([^"]*)")`)
 )
+
+func isMultiColumnReturn(cypher string) bool {
+	m := returnClauseRe.FindStringSubmatch(cypher)
+	if m == nil {
+		return false
+	}
+	for _, ch := range m[1] {
+		if ch == ',' {
+			return true
+		}
+	}
+	return false
+}
 
 type cypherNodeRef struct {
 	alias  string
@@ -586,16 +627,20 @@ func (g *guardedGraph) Query(ctx context.Context, cypher string, params map[stri
 	if err != nil {
 		return err
 	}
-	if nerr := g.authorizeCypherNodes(ctx, nodes); nerr != nil {
+	allAllowAll, nerr := g.authorizeCypherNodes(ctx, nodes)
+	if nerr != nil {
 		return nerr
 	}
 
-	if targetDec.AllowAll {
+	dest, isIDs := into.(*[]string)
+	if !isIDs || isMultiColumnReturn(cypher) {
+		if !allAllowAll || !targetDec.AllowAll {
+			return permissionDenied(targetEnt.Spec.Name, "", "multi-column graph query requires unrestricted read access on all matched entities")
+		}
 		return g.base.Query(ctx, cypher, params, into)
 	}
-	dest, isIDs := into.(*[]string)
-	if !isIDs {
-		return permissionDenied(targetEnt.Spec.Name, "", "filtered graph query requires *[]string target")
+	if targetDec.AllowAll {
+		return g.base.Query(ctx, cypher, params, into)
 	}
 	var rawIDs []string
 	if qerr := g.base.Query(ctx, cypher, params, &rawIDs); qerr != nil {
@@ -627,7 +672,7 @@ func (g *guardedGraph) TraverseAndHydrate(ctx context.Context, cypher string, pa
 		if werr := requireWildcardRead(ctx, g.pol, "unrecognized graph query requires unrestricted read access"); werr != nil {
 			return werr
 		}
-	} else if nerr := g.authorizeCypherNodes(ctx, nodes); nerr != nil {
+	} else if _, nerr := g.authorizeCypherNodes(ctx, nodes); nerr != nil {
 		return nerr
 	}
 	if dec.AllowAll {
@@ -636,28 +681,32 @@ func (g *guardedGraph) TraverseAndHydrate(ctx context.Context, cypher string, pa
 	return query.TraverseAndHydrate(ctx, g.reg, g.base, g.guardedRel, cypher, params, into)
 }
 
-func (g *guardedGraph) authorizeCypherNodes(ctx context.Context, nodes []cypherNodeRef) error {
+func (g *guardedGraph) authorizeCypherNodes(ctx context.Context, nodes []cypherNodeRef) (bool, error) {
+	allAllowAll := true
 	// Authorize every matched node label, and verify any bound seed id.
 	for _, n := range nodes {
 		ent, found := entityByGraphLabel(g.reg, n.label)
 		if !found {
-			return permissionDenied(EntityWildcard, "", fmt.Sprintf("unknown graph label %q", n.label))
+			return false, permissionDenied(EntityWildcard, "", fmt.Sprintf("unknown graph label %q", n.label))
 		}
 		dec, nerr := checkRead(ctx, g.pol, ent.Spec.Name)
 		if nerr != nil {
-			return nerr
+			return false, nerr
+		}
+		if !dec.AllowAll {
+			allAllowAll = false
 		}
 		if n.hasID && !dec.AllowAll {
 			allowed, aerr := filterAuthorizedIDs(ctx, g.rel, g.reg, ent.Spec.Name, []string{n.seedID}, dec)
 			if aerr != nil {
-				return aerr
+				return false, aerr
 			}
 			if !allowed[n.seedID] {
-				return permissionDenied(ent.Spec.Name, n.seedID, "graph seed access denied")
+				return false, permissionDenied(ent.Spec.Name, n.seedID, "graph seed access denied")
 			}
 		}
 	}
-	return nil
+	return allAllowAll, nil
 }
 
 func (g *guardedGraph) ApplyMutations(ctx context.Context, target string, muts []projection.Mutation) error {
