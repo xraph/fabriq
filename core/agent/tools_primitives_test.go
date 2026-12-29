@@ -8,6 +8,7 @@ import (
 	"github.com/xraph/fabriq/core/command"
 	"github.com/xraph/fabriq/core/fabriqtest"
 	"github.com/xraph/fabriq/core/projection"
+	"github.com/xraph/fabriq/core/query"
 )
 
 func toolByName(tools []Tool, name string) (Tool, bool) {
@@ -25,10 +26,10 @@ func TestTools_ListsAllPrimitives(t *testing.T) {
 	tk, _ := NewToolkit(ff, reg, stubEmbedder{dims: 3, vec: []float32{1, 0, 0}}, Config{VectorDims: 3})
 
 	tools := tk.Tools()
-	if len(tools) != 11 {
-		t.Fatalf("want 11 tools, got %d", len(tools))
+	if len(tools) != 12 {
+		t.Fatalf("want 12 tools, got %d", len(tools))
 	}
-	for _, name := range []string{"recall", "vector_similar", "search", "graph_traverse", "get", "remember", "map", "digest", "resolve", "describe_fabric", "reground"} {
+	for _, name := range []string{"recall", "vector_similar", "search", "graph_traverse", "get", "remember", "simulate_remember", "map", "digest", "resolve", "describe_fabric", "reground"} {
 		tl, ok := toolByName(tools, name)
 		if !ok {
 			t.Fatalf("missing tool %q", name)
@@ -98,5 +99,35 @@ func TestTools_SearchDispatch(t *testing.T) {
 	}
 	if len(hits) != 1 || hits[0]["id"] != res.AggID {
 		t.Fatalf("want 1 hit %q, got %+v", res.AggID, hits)
+	}
+}
+
+func TestTools_SimulateRememberDispatch(t *testing.T) {
+	reg := testRegistry(t)
+	w := fabriqtest.NewWorld(reg)
+	ff := fabriqtest.NewFabric(w)
+	tk, _ := NewToolkit(ff, reg, nil, Config{
+		Write: WritePolicy{Allow: map[string][]command.Op{"doc": {command.OpCreate}}},
+	})
+	ctx := testCtx(t)
+
+	tl, ok := toolByName(tk.Tools(), "simulate_remember")
+	if !ok {
+		t.Fatal("missing simulate_remember tool")
+	}
+	out, err := tl.Handler(ctx, json.RawMessage(`{"entity":"doc","op":"create","aggId":"sim-1","payload":{"title":"Preview"}}`))
+	if err != nil {
+		t.Fatalf("simulate_remember handler: %v", err)
+	}
+	sim, ok := out.(command.SimulationResult)
+	if !ok || len(sim.Diffs) != 1 {
+		t.Fatalf("unexpected simulation result: %#v", out)
+	}
+	var rows []tDoc
+	if err := w.Rel.List(ctx, "doc", query.ListQuery{}, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("simulate_remember committed %d rows, want 0", len(rows))
 	}
 }

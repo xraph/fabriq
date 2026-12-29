@@ -247,6 +247,38 @@ func TestRecall_ExplainPassthrough(t *testing.T) {
 	}
 }
 
+func TestRecall_AltitudePassthrough(t *testing.T) {
+	world, _ := buildSearchWorld(t)
+	e := fakeBackedAdminExt(t, world, WithEmbedder(stubEmbedder{dims: 3}))
+	h := buildHandler(t, e)
+
+	for _, alt := range []any{"foveated", "entity", 1} {
+		buf, err := json.Marshal(map[string]any{
+			"query":    "sprocket",
+			"entities": []string{"widget"},
+			"altitude": alt,
+			"explain":  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := doInProcess(t, h, http.MethodPost, "/admin/recall", bytes.NewReader(buf))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("altitude=%v status=%d body=%s", alt, rec.Code, rec.Body.String())
+		}
+		var got recallResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if got.Explanation == nil || got.Explanation.Altitude.Requested == "" {
+			t.Fatalf("expected altitude decision in explanation for %v, got %+v", alt, got.Explanation)
+		}
+		if alt == "foveated" && got.Explanation.Altitude.Resolved != "foveated" {
+			t.Fatalf("expected resolved=foveated, got %+v", got.Explanation.Altitude)
+		}
+	}
+}
+
 // contains reports whether s contains v.
 func contains(s []string, v string) bool {
 	for _, x := range s {

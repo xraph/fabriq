@@ -51,12 +51,32 @@ curl -X POST /api/v1/agent/mcp -d '{
 }'
 ```
 
-The tool surface (six tools): `recall`, `vector_similar`, `search`,
-`graph_traverse`, `get`, and `remember`. Protocol errors (unknown method, bad
-params, unparseable body) return a JSON-RPC `error` object; **tool execution**
+The tool surface exposes twelve tools:
+
+| Tool | Purpose |
+| --- | --- |
+| `recall` | Hybrid RRF recall with `altitude` (`auto`, `entity`, `scope`, `tenant`, `foveated`) and `format` (`json`, `markdown`, `xml`) |
+| `vector_similar` | Semantic nearest-neighbor search by query text |
+| `search` | Full-text search over indexed fields |
+| `graph_traverse` | Read-only openCypher traversal |
+| `get` | Fetch one authoritative entity row by ID |
+| `remember` | Guarded command-plane write (`WritePolicy`) |
+| `simulate_remember` | Transactional dry-run write preview returning diffs and events with zero committed rows |
+| `map` | Compact Merkle tree outline with optional `knownHashes` diff |
+| `digest` | Inspect one digest node summary and immediate children |
+| `resolve` | Exact `ContentHash` and nearby `SemHash` lookup |
+| `describe_fabric` | Introspect registered entities, capabilities, graph edges, and allowed write ops |
+| `reground` | Incremental Merkle-diff context delta from an opaque session cursor |
+
+For local stdio clients (such as desktop MCP hosts), run:
+
+```bash
+fabriq ai mcp-stdio --tenant acme
+```
+
+Protocol errors (unknown method, bad params, unparseable body) return a JSON-RPC `error` object; **tool execution**
 errors (a denied write, a failed embed) return a normal result with
-`isError: true` and the reason — so the agent sees them and can react, exactly
-as MCP intends.
+`isError: true` and the reason, so the agent sees them and can react, as MCP intends.
 
 <Callout type="info">
   The JSON-RPC dispatcher is transport-neutral (`dispatch.go` imports no Forge):

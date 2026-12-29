@@ -43,6 +43,8 @@ type recallRequest struct {
 	// Hops is the graph-expansion depth for the graph channel. Defaults to the
 	// Toolkit's own default (1) when omitted or non-positive.
 	Hops int `json:"hops,omitempty"`
+	// Altitude selects the distillation layer ("auto"|"entity"|"scope"|"tenant"|"foveated" or 0..4).
+	Altitude agent.Altitude `json:"altitude,omitempty"`
 	// Explain opts into returning per-item RRF channel scores, graph
 	// provenance, pruning reasons, and per-channel latency diagnostics.
 	Explain bool `json:"explain,omitempty"`
@@ -221,6 +223,7 @@ func (c *adminController) handleRecall(ctx forge.Context) error {
 		Budget:   budget,
 		K:        k,
 		Hops:     body.Hops,
+		Altitude: body.Altitude,
 		Explain:  body.Explain,
 	})
 	if recallErr != nil {

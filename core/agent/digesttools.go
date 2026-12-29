@@ -48,24 +48,18 @@ const resolveHammingThreshold = 8
 // duplicating the paging logic. Returns (nil, nil) when DigestEntity is not
 // registered.
 func (t *Toolkit) listDigestRows(ctx context.Context) ([]digestRow, error) {
-	ent, ok := t.reg.Get(DigestEntity)
-	if !ok {
-		return nil, nil
+	raw, err := t.listAllDigestRowsRaw(ctx)
+	if err != nil || raw == nil {
+		return raw, err
 	}
-	var all []digestRow
-	for offset := 0; ; offset += mapBatch {
-		rows, err := listEntityVals(ctx, t.fab.Relational(), ent, mapBatch, offset)
-		if err != nil {
-			return nil, err
+	out := make([]digestRow, 0, len(raw))
+	for _, r := range raw {
+		if isLensNodeID(r.ID) {
+			continue
 		}
-		for _, m := range rows {
-			all = append(all, digestRowFromVals(m))
-		}
-		if len(rows) < mapBatch {
-			break
-		}
+		out = append(out, r)
 	}
-	return all, nil
+	return out, nil
 }
 
 // Map returns a compact outline of the tenant's context-distillation Merkle tree.

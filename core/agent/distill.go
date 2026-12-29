@@ -681,21 +681,25 @@ func (d *Distiller) getByContentHash(ctx context.Context, contentHash string) (d
 	if !ok {
 		return digestRow{}, false, fmt.Errorf("agent: %q not registered", DigestEntity)
 	}
-	q := query.ListQuery{Where: query.Where{query.Eq("content_hash", contentHash)}, Limit: 1}
+	q := query.ListQuery{Where: query.Where{query.Eq("content_hash", contentHash)}, Limit: mapBatch}
 	mt := ent.Binding.ModelType()
 	slicePtr := reflect.New(reflect.SliceOf(mt))
 	if err := d.fab.Relational().List(ctx, DigestEntity, q, slicePtr.Interface()); err != nil {
 		return digestRow{}, false, err
 	}
 	slice := slicePtr.Elem()
-	if slice.Len() == 0 {
-		return digestRow{}, false, nil
+	for i := 0; i < slice.Len(); i++ {
+		vals, err := ent.Binding.ValuesByColumn(slice.Index(i).Interface())
+		if err != nil {
+			return digestRow{}, false, err
+		}
+		row := digestRowFromVals(vals)
+		if isLensNodeID(row.ID) {
+			continue
+		}
+		return row, true, nil
 	}
-	vals, err := ent.Binding.ValuesByColumn(slice.Index(0).Interface())
-	if err != nil {
-		return digestRow{}, false, err
-	}
-	return digestRowFromVals(vals), true, nil
+	return digestRow{}, false, nil
 }
 
 // upsertNode writes a digest_node row through the command plane using the

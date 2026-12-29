@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/xraph/forge/cli"
 
 	"github.com/xraph/fabriq"
+	"github.com/xraph/fabriq/adapters/openai"
 	"github.com/xraph/fabriq/core/agent"
 	"github.com/xraph/fabriq/core/registry"
 	"github.com/xraph/fabriq/core/tenant"
@@ -18,7 +20,61 @@ import (
 	"github.com/xraph/fabriq/forgeext/agentmcp"
 )
 
-const maxMCPStdioLineBytes = 4 << 20
+const (
+	maxMCPStdioLineBytes = 4 << 20
+	defaultOpenAIDims    = 768
+)
+
+// aiModelsFromEnv builds optional OpenAI-compatible Embedder and Summarizer
+// clients from FABRIQ_OPENAI_* environment variables. Returns (nil, nil, nil)
+// when neither model variable is set.
+func aiModelsFromEnv(getenv func(string) string) (*openai.Embedder, *openai.Summarizer, error) {
+	embedModel := strings.TrimSpace(getenv("FABRIQ_OPENAI_EMBED_MODEL"))
+	chatModel := strings.TrimSpace(getenv("FABRIQ_OPENAI_MODEL"))
+	if embedModel == "" && chatModel == "" {
+		return nil, nil, nil
+	}
+	baseURL := strings.TrimSpace(getenv("FABRIQ_OPENAI_BASE_URL"))
+	apiKey := strings.TrimSpace(getenv("FABRIQ_OPENAI_API_KEY"))
+
+	var emb *openai.Embedder
+	if embedModel != "" {
+		dims := defaultOpenAIDims
+		if raw := strings.TrimSpace(getenv("FABRIQ_OPENAI_DIMS")); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed <= 0 {
+				return nil, nil, fmt.Errorf("FABRIQ_OPENAI_DIMS must be a positive integer, got %q", raw)
+			}
+			dims = parsed
+		}
+		var err error
+		emb, err = openai.NewEmbedder(openai.EmbedConfig{
+			BaseURL:            baseURL,
+			APIKey:             apiKey,
+			Model:              embedModel,
+			Dims:               dims,
+			SendDimensions:     true,
+			TruncateMatryoshka: true,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var sum *openai.Summarizer
+	if chatModel != "" {
+		var err error
+		sum, err = openai.NewSummarizer(openai.SummarizeConfig{
+			BaseURL: baseURL,
+			APIKey:  apiKey,
+			Model:   chatModel,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return emb, sum, nil
+}
 
 func aiCommand() cli.Command {
 	cmd := cli.NewCommand("ai", "AI toolkit, distillation, and local MCP commands", func(ctx cli.CommandContext) error {

@@ -83,6 +83,18 @@ type Recaller interface {
 	Recall(ctx context.Context, req agent.RecallRequest) (agent.ContextPack, error)
 }
 
+// RegroundHTTPRequest is the JSON request body for POST /api/v1/reground.
+type RegroundHTTPRequest struct {
+	Cursor string `json:"cursor,omitempty"`
+	Scope  string `json:"scope,omitempty"`
+	Budget int    `json:"budget,omitempty"`
+}
+
+// SessionResumer serves incremental Merkle-diff re-grounding for POST /api/v1/reground.
+type SessionResumer interface {
+	Reground(ctx context.Context, req RegroundHTTPRequest) (agent.RegroundDelta, error)
+}
+
 // HTTPConfig configures the application-facing JSON HTTP gateway.
 type HTTPConfig struct {
 	// Fabric serves command execution and relational reads. Required.
@@ -93,6 +105,8 @@ type HTTPConfig struct {
 	Registry *registry.Registry
 	// Recaller serves POST /api/v1/recall. When nil, the endpoint returns 501.
 	Recaller Recaller
+	// Resumer serves POST /api/v1/reground. When nil, the endpoint returns 501.
+	Resumer SessionResumer
 	// AuthFunc resolves and stamps tenant (and optional scope) onto the request
 	// context from validated credentials. When nil, callers must wrap the
 	// handler in auth middleware that calls tenant.WithTenant.
@@ -201,6 +215,7 @@ type RecallHTTPRequest struct {
 	Hops     int            `json:"hops,omitempty"`
 	Filters  []FilterCond   `json:"filters,omitempty"`
 	Altitude agent.Altitude `json:"altitude,omitempty"`
+	Format   string         `json:"format,omitempty"`
 	Explain  bool           `json:"explain,omitempty"`
 }
 
@@ -238,6 +253,7 @@ func NewHTTPHandler(cfg HTTPConfig) (*HTTPHandler, error) {
 	h.mux.HandleFunc("POST /api/v1/query/get", h.handleQueryGet)
 	h.mux.HandleFunc("POST /api/v1/query/list", h.handleQueryList)
 	h.mux.HandleFunc("POST /api/v1/recall", h.handleRecall)
+	h.mux.HandleFunc("POST /api/v1/reground", h.handleReground)
 	return h, nil
 }
 
@@ -634,10 +650,46 @@ func (h *HTTPHandler) handleRecall(w http.ResponseWriter, r *http.Request) {
 	if pack.Warnings == nil {
 		pack.Warnings = []string{}
 	}
+	switch strings.ToLower(strings.TrimSpace(req.Format)) {
+	case "markdown":
+		pack.Formatted = pack.FormatMarkdown(agent.WithRegistry(h.cfg.Registry))
+	case "xml":
+		pack.Formatted = pack.FormatXML(agent.WithRegistry(h.cfg.Registry))
+	}
 	if inBM != "" {
 		w.Header().Set(HeaderBookmark, inBM)
 	}
 	writeJSON(w, http.StatusOK, pack)
+}
+
+func (h *HTTPHandler) handleReground(w http.ResponseWriter, r *http.Request) {
+	ctx, inBM, ok := h.prepareContext(w, r)
+	if !ok {
+		return
+	}
+	if h.cfg.Resumer == nil {
+		writeHTTPError(w, fabriqerr.New(fabriqerr.CodeNotConfigured, "Reground is not configured."))
+		return
+	}
+	var req RegroundHTTPRequest
+	if !h.decodeJSON(w, r, &req) {
+		return
+	}
+	delta, err := h.cfg.Resumer.Reground(ctx, req)
+	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	if delta.Changed == nil {
+		delta.Changed = []agent.DigestDelta{}
+	}
+	if delta.Deleted == nil {
+		delta.Deleted = []string{}
+	}
+	if inBM != "" {
+		w.Header().Set(HeaderBookmark, inBM)
+	}
+	writeJSON(w, http.StatusOK, delta)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

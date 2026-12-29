@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/xraph/forge"
@@ -150,14 +151,25 @@ func registerServe(app forge.App, s serveSettings, cfg fabriq.Config) error {
 		SyncInterval: s.DynamicSyncInterval,
 	}
 
-	fabricExt := forgeext.New(reg,
+	emb, sum, aiErr := aiModelsFromEnv(os.Getenv)
+	if aiErr != nil {
+		return aiErr
+	}
+	fabOpts := []forgeext.Option{
 		forgeext.WithConfig(cfg),
 		forgeext.WithWorker(true),
 		forgeext.WithReconcileInterval(s.ReconcileInterval),
 		// RLS is the only tenant fence behind the admin API, so a hosted
 		// server refuses a role that bypasses it.
 		forgeext.WithRequireRLS(s.AdminAPI && !s.AllowRLSBypass),
-	)
+	}
+	if emb != nil {
+		fabOpts = append(fabOpts, forgeext.WithEmbedder(emb))
+	}
+	if sum != nil {
+		fabOpts = append(fabOpts, forgeext.WithSummarizer(sum))
+	}
+	fabricExt := forgeext.New(reg, fabOpts...)
 	if err := app.RegisterExtension(fabricExt); err != nil {
 		return err
 	}
@@ -171,6 +183,9 @@ func registerServe(app forge.App, s serveSettings, cfg fabriq.Config) error {
 			// Raw SQL and dropping or renaming shared schema reach past one
 			// tenant, so only operator keys get them on a hosted server.
 			adminapi.WithOperatorOnlyInstanceOps(),
+		}
+		if emb != nil {
+			opts = append(opts, adminapi.WithEmbedder(emb))
 		}
 		if s.AdminLoginUser != "" && s.AdminLoginPassword != "" {
 			opts = append(opts, adminapi.WithAdminLogin(s.AdminLoginUser, s.AdminLoginPassword))

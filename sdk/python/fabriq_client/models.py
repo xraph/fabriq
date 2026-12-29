@@ -135,7 +135,8 @@ class RecallRequest:
     k: int = 0
     hops: int = 0
     filters: list[FilterCond] = field(default_factory=list)
-    altitude: int = 0
+    altitude: int | str = 0
+    format: str = ""
     explain: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -152,6 +153,8 @@ class RecallRequest:
             out["filters"] = [f.to_dict() for f in self.filters]
         if self.altitude:
             out["altitude"] = self.altitude
+        if self.format:
+            out["format"] = self.format
         if self.explain:
             out["explain"] = True
         return out
@@ -191,6 +194,7 @@ class ContextPack:
     tokens: int
     warnings: list[str] = field(default_factory=list)
     bookmark: str = ""
+    formatted: str = ""
     explanation: dict[str, Any] | None = None
 
     @classmethod
@@ -201,7 +205,48 @@ class ContextPack:
             tokens=int(data.get("tokens", 0)),
             warnings=[str(w) for w in data.get("warnings") or []],
             bookmark=bookmark,
+            formatted=str(data.get("formatted", "")),
             explanation=data.get("explanation") if isinstance(data.get("explanation"), dict) else None,
+        )
+
+
+@dataclass(frozen=True)
+class DigestDelta:
+    """One new or modified digest node returned by POST /api/v1/reground."""
+
+    node: dict[str, Any]
+    summary: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DigestDelta:
+        return cls(
+            node=dict(data.get("node") or {}),
+            summary=str(data.get("summary", "")),
+        )
+
+
+@dataclass(frozen=True)
+class RegroundDelta:
+    """Incremental Merkle-diff response returned by POST /api/v1/reground."""
+
+    changed: list[DigestDelta]
+    deleted: list[str]
+    unchanged: int
+    tokens: int
+    omitted: int
+    next_cursor: str
+    markdown: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RegroundDelta:
+        return cls(
+            changed=[DigestDelta.from_dict(it) for it in data.get("changed") or []],
+            deleted=[str(d) for d in data.get("deleted") or []],
+            unchanged=int(data.get("unchanged", 0)),
+            tokens=int(data.get("tokens", 0)),
+            omitted=int(data.get("omitted", 0)),
+            next_cursor=str(data.get("nextCursor", data.get("next_cursor", ""))),
+            markdown=str(data.get("markdown", "")),
         )
 
 

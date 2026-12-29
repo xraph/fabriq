@@ -395,7 +395,11 @@ func (d *Distiller) listNodes(ctx context.Context, level int) ([]digestRow, erro
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, digestRowFromVals(vals))
+		row := digestRowFromVals(vals)
+		if isLensNodeID(row.ID) {
+			continue
+		}
+		out = append(out, row)
 	}
 	return out, nil
 }

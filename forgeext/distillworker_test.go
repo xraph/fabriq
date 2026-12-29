@@ -382,3 +382,94 @@ func TestDistillHandler_SkipsWhenChangedFieldsMissSourceAndScopeFields(t *testin
 		t.Fatalf("expected scope-field patch to schedule distill, got %d dirty entries", dirtyCount)
 	}
 }
+
+type countingSum struct {
+	mu      sync.Mutex
+	byScope map[string]int
+	total   int
+}
+
+func (c *countingSum) Summarize(_ context.Context, in agent.SummaryInput) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.total++
+	if len(in.Children) > 0 {
+		if in.Scope.ID != "" {
+			c.byScope[in.Scope.ID]++
+		}
+		out := "rollup"
+		for _, ch := range in.Children {
+			out += "|" + ch.Summary
+		}
+		return out, nil
+	}
+	return "l0(" + string(in.Raw) + ")", nil
+}
+
+func (c *countingSum) scopeCalls(scope string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.byScope[scope]
+}
+
+func TestDistillSweeper_UsesRollupDirtyToSkipUntouchedScopes(t *testing.T) {
+	reg := distillReg(t)
+	w := fabriqtest.NewWorld(reg)
+	fab := fabriqtest.NewFabric(w)
+	cas := fabriqtest.NewFakeCAS()
+	cs := &countingSum{byScope: map[string]int{}}
+	d, err := agent.NewDistiller(fab, reg, stubEmb{}, cs, nil, cas, agent.DistillConfig{VectorDims: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := newDistillSweeper(d, 5*time.Millisecond, 50*time.Millisecond, nil)
+	handle := distillHandler(context.Background(), sw)
+
+	// Seed two distinct scopes.
+	for _, env := range []event.Envelope{
+		{TenantID: "acme", Aggregate: "note", AggID: "n1", Type: "note.created",
+			Payload: json.RawMessage(`{"id":"n1","title":"Pump 1","body":"normal","site_id":"site-1"}`)},
+		{TenantID: "acme", Aggregate: "note", AggID: "n2", Type: "note.created",
+			Payload: json.RawMessage(`{"id":"n2","title":"Pump 2","body":"steady","site_id":"site-2"}`)},
+	} {
+		if err := handle("s-init", env); err != nil {
+			t.Fatalf("handle init: %v", err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cs.scopeCalls("site-1") >= 1 && cs.scopeCalls("site-2") >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s1Before := cs.scopeCalls("site-1")
+	s2Before := cs.scopeCalls("site-2")
+	if s1Before == 0 || s2Before == 0 {
+		t.Fatalf("expected both scopes summarized initially, got site-1=%d site-2=%d", s1Before, s2Before)
+	}
+
+	// Update ONLY site-1. RollupDirty must re-summarize site-1 and SKIP site-2.
+	upd := event.Envelope{
+		TenantID: "acme", Aggregate: "note", AggID: "n1", Type: "note.updated",
+		Payload: json.RawMessage(`{"id":"n1","title":"Pump 1","body":"high vibration alert","site_id":"site-1"}`),
+	}
+	if err := handle("s-upd", upd); err != nil {
+		t.Fatalf("handle update: %v", err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cs.scopeCalls("site-1") > s1Before {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cs.scopeCalls("site-1") <= s1Before {
+		t.Fatalf("expected site-1 to be re-summarized (before=%d after=%d)", s1Before, cs.scopeCalls("site-1"))
+	}
+	if cs.scopeCalls("site-2") != s2Before {
+		t.Fatalf("expected untouched site-2 to be skipped by RollupDirty (before=%d after=%d)", s2Before, cs.scopeCalls("site-2"))
+	}
+}

@@ -112,3 +112,49 @@ func TestRunMCPStdio_FullRoundTrip(t *testing.T) {
 		t.Fatalf("reground missing nextCursor: %s", lines[3])
 	}
 }
+
+func TestAIModelsFromEnv_UnsetAndConfigured(t *testing.T) {
+	// Unset returns nil, nil, nil.
+	emb, sum, err := aiModelsFromEnv(func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("unset error: %v", err)
+	}
+	if emb != nil || sum != nil {
+		t.Fatalf("expected nil models when unset, got emb=%v sum=%v", emb, sum)
+	}
+
+	// Configured builds OpenAI-compatible Embedder and Summarizer with custom dims.
+	env := map[string]string{
+		"FABRIQ_OPENAI_API_KEY":     "sk-test",
+		"FABRIQ_OPENAI_BASE_URL":    "http://localhost:11434/v1",
+		"FABRIQ_OPENAI_EMBED_MODEL": "nomic-embed-text",
+		"FABRIQ_OPENAI_MODEL":       "llama3.2",
+		"FABRIQ_OPENAI_DIMS":        "512",
+	}
+	emb, sum, err = aiModelsFromEnv(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("configured error: %v", err)
+	}
+	if emb == nil || emb.Dims() != 512 {
+		t.Fatalf("expected embedder with dims=512, got %v", emb)
+	}
+	if sum == nil {
+		t.Fatal("expected non-nil summarizer")
+	}
+
+	// Default dims is 768 when FABRIQ_OPENAI_DIMS is unset.
+	delete(env, "FABRIQ_OPENAI_DIMS")
+	emb, _, err = aiModelsFromEnv(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("default dims error: %v", err)
+	}
+	if emb == nil || emb.Dims() != 768 {
+		t.Fatalf("expected default dims=768, got %v", emb)
+	}
+
+	// Invalid dims returns error naming FABRIQ_OPENAI_DIMS.
+	env["FABRIQ_OPENAI_DIMS"] = "not-a-number"
+	if _, _, err = aiModelsFromEnv(func(k string) string { return env[k] }); err == nil || !strings.Contains(err.Error(), "FABRIQ_OPENAI_DIMS") {
+		t.Fatalf("expected FABRIQ_OPENAI_DIMS error, got %v", err)
+	}
+}

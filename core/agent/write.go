@@ -91,40 +91,50 @@ func (t *Toolkit) decodePayload(entity string, raw json.RawMessage) (any, error)
 	return ptr, nil
 }
 
-// Remember performs a guarded write through the command plane. Power is
-// WritePolicy ∩ tenant scope (inherited from ctx) ∩ lifecycle-hook rules
-// (inherited from Exec). Errors are typed WriteErrors.
-func (t *Toolkit) Remember(ctx context.Context, req RememberRequest) (command.Result, error) {
+// prepareRememberCommand validates req against the registry, WritePolicy, and
+// entity payload schema, returning a ready command.Command or typed *WriteError.
+func (t *Toolkit) prepareRememberCommand(req RememberRequest) (command.Command, error) {
 	op, ok := parseOp(req.Op)
 	if !ok {
-		return command.Result{}, &WriteError{Code: "validation_failed", Msg: fmt.Sprintf("unknown op %q", req.Op)}
+		return command.Command{}, &WriteError{Code: "validation_failed", Msg: fmt.Sprintf("unknown op %q", req.Op)}
 	}
 	// Unknown entity → validation_failed for ALL ops (including delete).
 	if _, ok := t.reg.Get(req.Entity); !ok {
-		return command.Result{}, &WriteError{Code: "validation_failed", Msg: fmt.Sprintf("unknown entity %q", req.Entity)}
+		return command.Command{}, &WriteError{Code: "validation_failed", Msg: fmt.Sprintf("unknown entity %q", req.Entity)}
 	}
 	if !t.cfg.Write.allows(req.Entity, op) {
-		return command.Result{}, &WriteError{Code: "not_allowed", Msg: fmt.Sprintf("%s on %q not permitted", req.Op, req.Entity)}
+		return command.Command{}, &WriteError{Code: "not_allowed", Msg: fmt.Sprintf("%s on %q not permitted", req.Op, req.Entity)}
 	}
 	var payload any
 	if op != command.OpDelete {
 		// Empty payload for a non-delete op is a caller error; surface it before Exec.
 		if len(req.Payload) == 0 {
-			return command.Result{}, &WriteError{Code: "validation_failed", Msg: "empty payload"}
+			return command.Command{}, &WriteError{Code: "validation_failed", Msg: "empty payload"}
 		}
 		p, err := t.decodePayload(req.Entity, req.Payload)
 		if err != nil {
-			return command.Result{}, &WriteError{Code: "validation_failed", Msg: "payload", Err: err}
+			return command.Command{}, &WriteError{Code: "validation_failed", Msg: "payload", Err: err}
 		}
 		payload = p
 	}
-	res, err := t.fab.Exec(ctx, command.Command{
+	return command.Command{
 		Entity:          req.Entity,
 		Op:              op,
 		AggID:           req.AggID,
 		Payload:         payload,
 		ExpectedVersion: req.ExpectedVersion,
-	})
+	}, nil
+}
+
+// Remember performs a guarded write through the command plane. Power is
+// WritePolicy ∩ tenant scope (inherited from ctx) ∩ lifecycle-hook rules
+// (inherited from Exec). Errors are typed WriteErrors.
+func (t *Toolkit) Remember(ctx context.Context, req RememberRequest) (command.Result, error) {
+	cmd, err := t.prepareRememberCommand(req)
+	if err != nil {
+		return command.Result{}, err
+	}
+	res, err := t.fab.Exec(ctx, cmd)
 	if err != nil {
 		code := "exec_failed"
 		switch {

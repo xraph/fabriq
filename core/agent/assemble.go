@@ -39,6 +39,7 @@ type ContextPack struct {
 	Omitted     int                `json:"omitted"`
 	Tokens      int                `json:"tokens"`
 	Warnings    []string           `json:"warnings,omitempty"`
+	Formatted   string             `json:"formatted,omitempty"`
 	Explanation *RecallExplanation `json:"explanation,omitempty"`
 }
 

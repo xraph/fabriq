@@ -645,3 +645,114 @@ func TestHTTPAPI_RecallExplainForwarded(t *testing.T) {
 		t.Fatalf("missing item explain in response body: %s", rec.Body.String())
 	}
 }
+
+type stubResumer struct {
+	delta agent.RegroundDelta
+	err   error
+	got   RegroundHTTPRequest
+}
+
+func (s *stubResumer) Reground(_ context.Context, req RegroundHTTPRequest) (agent.RegroundDelta, error) {
+	s.got = req
+	if s.err != nil {
+		return agent.RegroundDelta{}, s.err
+	}
+	return s.delta, nil
+}
+
+func TestHTTPAPI_RecallFormatAndReground(t *testing.T) {
+	world, fab := newTestWorld(t)
+	stub := &stubRecaller{
+		pack: agent.ContextPack{
+			Items: []agent.ContextItem{
+				{Entity: "widget", ID: "w1", Row: json.RawMessage(`{"name":"Pump"}`), Score: 0.5, Source: []string{"search"}, Tokens: 8},
+			},
+			Tokens: 8,
+		},
+	}
+
+	// Without Resumer, POST /api/v1/reground returns 501.
+	hNoResumer, err := NewHTTPHandler(HTTPConfig{
+		Fabric:   fab,
+		Registry: world.Registry,
+		Recaller: stub,
+		AuthFunc: headerAuth,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	rec501 := doJSONPost(t, hNoResumer, "/api/v1/reground", map[string]any{}, map[string]string{"X-Tenant-ID": testTenant})
+	if rec501.Code != http.StatusNotImplemented {
+		t.Fatalf("unconfigured reground status = %d, want 501; body=%s", rec501.Code, rec501.Body.String())
+	}
+
+	// Recall with format="markdown" and format="xml" populates formatted.
+	for _, tc := range []struct {
+		format string
+		want   string
+	}{
+		{"markdown", "## Authoritative Records"},
+		{"xml", "<context "},
+	} {
+		rec := doJSONPost(t, hNoResumer, "/api/v1/recall", map[string]any{
+			"query":    "pump",
+			"entities": []string{"widget"},
+			"format":   tc.format,
+		}, map[string]string{"X-Tenant-ID": testTenant})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("format=%s status=%d body=%s", tc.format, rec.Code, rec.Body.String())
+		}
+		var got agent.ContextPack
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if !strings.Contains(got.Formatted, tc.want) {
+			t.Fatalf("format=%s formatted=%q missing %q", tc.format, got.Formatted, tc.want)
+		}
+	}
+
+	// With Resumer: valid request returns 200 RegroundDelta; bad cursor returns 400.
+	resumer := &stubResumer{
+		delta: agent.RegroundDelta{
+			Changed:    []agent.DigestDelta{},
+			Deleted:    []string{},
+			Unchanged:  3,
+			NextCursor: "cur-2",
+			Markdown:   "## Context Delta (0 Changed, 0 Deleted, 3 Unchanged)",
+		},
+	}
+	h, err := NewHTTPHandler(HTTPConfig{
+		Fabric:   fab,
+		Registry: world.Registry,
+		Recaller: stub,
+		Resumer:  resumer,
+		AuthFunc: headerAuth,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	rec := doJSONPost(t, h, "/api/v1/reground", map[string]any{
+		"cursor": "cur-1",
+		"scope":  "site-1",
+		"budget": 500,
+	}, map[string]string{"X-Tenant-ID": testTenant})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reground status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if resumer.got.Cursor != "cur-1" || resumer.got.Scope != "site-1" || resumer.got.Budget != 500 {
+		t.Fatalf("unexpected reground req: %+v", resumer.got)
+	}
+	var delta agent.RegroundDelta
+	if err := json.Unmarshal(rec.Body.Bytes(), &delta); err != nil {
+		t.Fatalf("decode delta: %v", err)
+	}
+	if delta.NextCursor != "cur-2" || delta.Unchanged != 3 {
+		t.Fatalf("unexpected delta: %+v", delta)
+	}
+
+	resumer.err = fabriqerr.New(fabriqerr.CodeInvalidInput, "invalid session cursor")
+	rec400 := doJSONPost(t, h, "/api/v1/reground", map[string]any{"cursor": "bad!"}, map[string]string{"X-Tenant-ID": testTenant})
+	if rec400.Code != http.StatusBadRequest {
+		t.Fatalf("bad cursor status = %d, want 400; body=%s", rec400.Code, rec400.Body.String())
+	}
+}

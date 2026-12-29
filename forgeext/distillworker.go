@@ -173,7 +173,9 @@ func (s *distillSweeper) sweep(tenantID string) {
 		defer span.End()
 		var failures int
 		var lastErr error
+		dirtyIDs := make([]string, 0, len(envs))
 		for _, env := range envs {
+			dirtyIDs = append(dirtyIDs, agent.L0ID(env.Aggregate, env.AggID))
 			if _, derr := s.d.DistillEvent(ctx, env); derr != nil {
 				failures++
 				lastErr = derr
@@ -182,7 +184,7 @@ func (s *distillSweeper) sweep(tenantID string) {
 				}
 			}
 		}
-		if _, rerr := s.d.Rollup(ctx); rerr != nil {
+		if _, rerr := s.d.RollupDirty(ctx, dirtyIDs); rerr != nil {
 			failures++
 			lastErr = rerr
 			if s.m != nil {

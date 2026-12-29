@@ -39,6 +39,12 @@ func (f *fakeFabric) ExecBatch(ctx context.Context, cmds []command.Command) ([]c
 	return f.x.ExecBatch(ctx, cmds)
 }
 
+// Simulate dry-runs cmds inside a rolled-back tenant transaction so tests can
+// verify dry-run agent write previews with zero committed state.
+func (f *fakeFabric) Simulate(ctx context.Context, cmds []command.Command) (command.SimulationResult, error) {
+	return f.x.Simulate(ctx, cmds)
+}
+
 func (f *fakeFabric) Relational() query.RelationalQuerier { return f.w.Rel }
 func (f *fakeFabric) Graph() query.GraphQuerier           { return f.w.Graph }
 func (f *fakeFabric) Search() query.SearchQuerier         { return f.w.Search }

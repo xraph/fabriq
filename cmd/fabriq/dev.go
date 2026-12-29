@@ -127,16 +127,31 @@ func buildDevApp(s devSettings) (forge.App, error) {
 		Version:     version,
 		HTTPAddress: s.HTTPAddr,
 	})
-	fabricExt := forgeext.New(reg,
+	emb, sum, aiErr := aiModelsFromEnv(os.Getenv)
+	if aiErr != nil {
+		return nil, aiErr
+	}
+	fabOpts := []forgeext.Option{
 		forgeext.WithConfig(cfg),
 		forgeext.WithWorker(true),
 		forgeext.WithReconcileInterval(s.ReconcileInterval),
 		forgeext.WithRequireRLS(false),
-	)
+	}
+	if emb != nil {
+		fabOpts = append(fabOpts, forgeext.WithEmbedder(emb))
+	}
+	if sum != nil {
+		fabOpts = append(fabOpts, forgeext.WithSummarizer(sum))
+	}
+	fabricExt := forgeext.New(reg, fabOpts...)
 	if err := app.RegisterExtension(fabricExt); err != nil {
 		return nil, err
 	}
-	adminExt := adminapi.NewAdminAPI(fabricExt, adminapi.WithTenantsAdmin())
+	adminOpts := []adminapi.Option{adminapi.WithTenantsAdmin()}
+	if emb != nil {
+		adminOpts = append(adminOpts, adminapi.WithEmbedder(emb))
+	}
+	adminExt := adminapi.NewAdminAPI(fabricExt, adminOpts...)
 	if err := app.RegisterExtension(adminExt); err != nil {
 		return nil, err
 	}

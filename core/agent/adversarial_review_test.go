@@ -13,6 +13,8 @@ import (
 
 	"github.com/xraph/fabriq/core/command"
 	"github.com/xraph/fabriq/core/fabriqtest"
+	"github.com/xraph/fabriq/core/query"
+	"github.com/xraph/fabriq/core/registry"
 	"github.com/xraph/fabriq/core/tenant"
 )
 
@@ -367,4 +369,194 @@ func TestAdversarial_MultiTenantConcurrencyRaceTorture(t *testing.T) {
 	for err = range errs {
 		t.Fatalf("concurrency error: %v", err)
 	}
+}
+
+func TestAdversarial_Wave2LensesIsolationAndHostileNames(t *testing.T) {
+	reg := registry.New()
+	reg.MustRegister(registry.EntitySpec{
+		Name: "snote", Kind: registry.KindAggregate, Model: (*scopedNote)(nil),
+		Distill: &registry.DistillSpec{SourceFields: []string{"title", "body"}, Scopes: []string{"site"}},
+	})
+	_ = EnsureDigestEntity(reg)
+	if err := reg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	w := fabriqtest.NewWorld(reg)
+	fab := newFakeFabric(t, w)
+	cas := fabriqtest.NewFakeCAS()
+	emb := stubEmbedder{dims: 3, vec: []float32{1, 0, 0}}
+
+	d, err := NewDistiller(fab, reg, emb, &concurrentSummarizer{}, nil, cas, DistillConfig{VectorDims: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk, err := NewToolkit(fab, reg, emb, Config{VectorDims: 3, CAS: cas})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctxA, _ := tenant.WithTenant(context.Background(), "tenant-a")
+	ctxB, _ := tenant.WithTenant(context.Background(), "tenant-b")
+
+	// Hostile lens names rejected across every entry point.
+	for _, bad := range []string{"", "../etc", "lens:nested", "a b", strings.Repeat("z", 40)} {
+		if ValidateLensName(bad) == nil {
+			t.Fatalf("ValidateLensName accepted %q", bad)
+		}
+		if _, berr := d.BuildLens(ctxA, DistillLens{Name: bad}); berr == nil {
+			t.Fatalf("BuildLens accepted %q", bad)
+		}
+		if _, perr := d.PromoteLens(ctxA, bad); perr == nil {
+			t.Fatalf("PromoteLens accepted %q", bad)
+		}
+		if _, merr := tk.MapLens(ctxA, bad, MapRequest{}); merr == nil {
+			t.Fatalf("MapLens accepted %q", bad)
+		}
+		if _, derr := tk.DigestLens(ctxA, bad, TenantRootID()); derr == nil {
+			t.Fatalf("DigestLens accepted %q", bad)
+		}
+	}
+
+	// Tenant A builds a shadow lens; Tenant B must see zero nodes anywhere.
+	if _, eerr := fab.Exec(ctxA, command.Command{
+		Entity: "snote", Op: command.OpCreate, AggID: "a1",
+		Payload: &scopedNote{SiteID: "s1", Title: "Secret A", Body: "tenant-a-only"},
+	}); eerr != nil {
+		t.Fatal(eerr)
+	}
+	if _, berr := d.BuildLens(ctxA, DistillLens{Name: "audit", Summarizer: &concurrentSummarizer{}}); berr != nil {
+		t.Fatalf("BuildLens tenant A: %v", berr)
+	}
+
+	// Tenant A live Map/Resolve/Recall must NOT expose unpromoted lens nodes.
+	if lines, _ := tk.Map(ctxA, MapRequest{}); len(lines) != 0 {
+		t.Fatalf("unpromoted shadow lens leaked into live Map: %+v", lines)
+	}
+	if res, _ := tk.Resolve(ctxA, "0000000000000000"); res.Exact != nil || len(res.Near) != 0 {
+		for _, n := range res.Near {
+			if strings.HasPrefix(n.Node.ID, "lens:") {
+				t.Fatalf("shadow lens leaked into live Resolve: %+v", n)
+			}
+		}
+	}
+
+	// Tenant B sees zero shadow nodes and cannot promote or inspect Tenant A's lens.
+	if lines, _ := tk.MapLens(ctxB, "audit", MapRequest{}); len(lines) != 0 {
+		t.Fatalf("cross-tenant MapLens leak: %+v", lines)
+	}
+	if _, derr := tk.DigestLens(ctxB, "audit", L0ID("snote", "a1")); derr == nil {
+		t.Fatal("cross-tenant DigestLens must fail")
+	}
+	if _, perr := d.PromoteLens(ctxB, "audit"); perr == nil {
+		t.Fatal("cross-tenant PromoteLens must fail when tenant B has no shadow nodes")
+	}
+
+	// Promote for Tenant A; Tenant B still sees zero live nodes.
+	if _, perr := d.PromoteLens(ctxA, "audit"); perr != nil {
+		t.Fatalf("PromoteLens tenant A: %v", perr)
+	}
+	if linesB, _ := tk.Map(ctxB, MapRequest{}); len(linesB) != 0 {
+		t.Fatalf("cross-tenant live Map leak after promote: %+v", linesB)
+	}
+}
+
+func TestAdversarial_Wave2GuardFailClosedAndConcurrentSimulate(t *testing.T) {
+	reg := registry.New()
+	reg.MustRegister(registry.EntitySpec{
+		Name: "snote", Kind: registry.KindAggregate, Model: (*scopedNote)(nil),
+		Distill: &registry.DistillSpec{SourceFields: []string{"title", "body"}, Scopes: []string{"site"}},
+	})
+	_ = EnsureDigestEntity(reg)
+	if err := reg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	w := fabriqtest.NewWorld(reg)
+	fab := newFakeFabric(t, w)
+	cas := fabriqtest.NewFakeCAS()
+	emb := stubEmbedder{dims: 3, vec: []float32{1, 0, 0}}
+
+	errGuard := &erroringGuard{}
+	d, err := NewDistiller(fab, reg, emb, &concurrentSummarizer{}, errGuard, cas, DistillConfig{VectorDims: 3, FailOpenGuard: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := testCtx(t)
+
+	// Guard errors must fail closed on DistillDocument, DistillQuantitativeScope, BuildLens, and ConsolidatePlaybooks.
+	if changed, derr := d.DistillDocument(ctx, DocumentDistillInput{ID: "d1", Title: "T", Text: "body"}); derr != nil || changed {
+		t.Fatalf("DistillDocument must fail closed on guard error: changed=%v err=%v", changed, derr)
+	}
+	if changed, derr := d.DistillQuantitativeScope(ctx, "site", "s1", []QuantitativeSignal{
+		{Metric: "temp", Points: []QuantitativePoint{{Timestamp: 1, Value: 10}, {Timestamp: 2, Value: 50}}},
+	}); derr != nil || changed {
+		t.Fatalf("DistillQuantitativeScope must fail closed on guard error: changed=%v err=%v", changed, derr)
+	}
+	if _, eerr := fab.Exec(ctx, command.Command{
+		Entity: "snote", Op: command.OpCreate, AggID: "n1",
+		Payload: &scopedNote{SiteID: "s1", Title: "Hi", Body: "there"},
+	}); eerr != nil {
+		t.Fatal(eerr)
+	}
+	if rep, berr := d.BuildLens(ctx, DistillLens{Name: "guarded", Summarizer: &concurrentSummarizer{}}); berr != nil || rep.BuiltL0 != 0 {
+		t.Fatalf("BuildLens must fail closed on guard error: rep=%+v err=%v", rep, berr)
+	}
+	pbs, perr := ConsolidatePlaybooks(ctx, &concurrentSummarizer{}, errGuard, []EpisodicTrace{
+		{ID: "1", Goal: "g", Tools: []string{"recall"}, Succeeded: true, Summary: "ok"},
+		{ID: "2", Goal: "g", Tools: []string{"recall"}, Succeeded: true, Summary: "ok"},
+	}, 2)
+	if perr != nil || len(pbs) != 0 {
+		t.Fatalf("ConsolidatePlaybooks must fail closed on guard error: pbs=%+v err=%v", pbs, perr)
+	}
+
+	// Concurrent SimulateRemember enforces WritePolicy and commits zero rows.
+	tk, err := NewToolkit(fab, reg, emb, Config{
+		VectorDims: 3,
+		Write:      WritePolicy{Allow: map[string][]command.Op{"snote": {command.OpCreate}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if _, serr := tk.SimulateRemember(ctx, RememberRequest{Entity: "snote", Op: "delete", AggID: "n1"}); serr == nil {
+				errs <- fmt.Errorf("expected disallowed delete error")
+				return
+			}
+			sim, serr := tk.SimulateRemember(ctx, RememberRequest{
+				Entity:  "snote",
+				Op:      "create",
+				AggID:   fmt.Sprintf("sim-%d", idx),
+				Payload: json.RawMessage(`{"title":"Dry","body":"Never commits"}`),
+			})
+			if serr != nil {
+				errs <- serr
+				return
+			}
+			if len(sim.Diffs) != 1 {
+				errs <- fmt.Errorf("expected 1 diff, got %d", len(sim.Diffs))
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent simulate error: %v", e)
+	}
+	var rows []scopedNote
+	if lerr := w.Rel.List(ctx, "snote", query.ListQuery{}, &rows); lerr != nil {
+		t.Fatal(lerr)
+	}
+	if len(rows) != 1 || rows[0].ID != "n1" {
+		t.Fatalf("SimulateRemember leaked committed rows: %+v", rows)
+	}
+}
+
+type erroringGuard struct{}
+
+func (erroringGuard) Guard(context.Context, GuardInput) (GuardResult, error) {
+	return GuardResult{}, errors.New("guard unreachable")
 }

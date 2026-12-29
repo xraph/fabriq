@@ -398,6 +398,62 @@ class FabriqClientTests(unittest.TestCase):
         self.assertEqual(pack.explanation, {"rrfK": 60, "channels": []})
         self.assertEqual(pack.items[0].explain, {"totalScore": 0.032, "channels": []})
 
+    def test_recall_altitude_format_and_reground(self) -> None:
+        req = RecallRequest(
+            query="pump",
+            entities=["widget"],
+            altitude="foveated",
+            format="markdown",
+        )
+        self.assertEqual(
+            req.to_dict(),
+            {
+                "query": "pump",
+                "entities": ["widget"],
+                "altitude": "foveated",
+                "format": "markdown",
+            },
+        )
+        opener = _RecordingOpener(
+            [
+                _FakeHTTPResponse(
+                    json.dumps(
+                        {
+                            "items": [],
+                            "omitted": 0,
+                            "tokens": 0,
+                            "warnings": [],
+                            "formatted": "## Authoritative Records\n- [widget:w1] name=Pump",
+                        }
+                    ).encode()
+                ),
+                _FakeHTTPResponse(
+                    json.dumps(
+                        {
+                            "changed": [{"node": {"id": "digest:1:scope:site:s1", "level": 1}, "summary": "ok"}],
+                            "deleted": ["digest:0:note:old"],
+                            "unchanged": 2,
+                            "tokens": 12,
+                            "omitted": 0,
+                            "nextCursor": "cur-2",
+                            "markdown": "## Context Delta",
+                        }
+                    ).encode()
+                ),
+            ]
+        )
+        client = FabriqClient("http://fabriq.local", tenant_id="tenant-a", opener=opener)
+        pack = client.recall(req)
+        self.assertIn("## Authoritative Records", pack.formatted)
+
+        delta = client.reground(cursor="cur-1", scope="s1", budget=500)
+        self.assertEqual(delta.next_cursor, "cur-2")
+        self.assertEqual(delta.unchanged, 2)
+        self.assertEqual(delta.deleted, ["digest:0:note:old"])
+        self.assertEqual(len(delta.changed), 1)
+        sent = json.loads((opener.requests[1][3] or b"{}").decode())
+        self.assertEqual(sent, {"cursor": "cur-1", "scope": "s1", "budget": 500})
+
 
 if __name__ == "__main__":
     unittest.main()

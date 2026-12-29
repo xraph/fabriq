@@ -32,6 +32,7 @@ func (t *Toolkit) Tools() []Tool {
 		t.graphTraverseTool(),
 		t.getTool(),
 		t.rememberTool(),
+		t.simulateRememberTool(),
 		t.mapTool(),
 		t.digestTool(),
 		t.resolveTool(),
@@ -188,6 +189,21 @@ func (t *Toolkit) rememberTool() Tool {
 				return nil, fmt.Errorf("agent: remember args: %w", err)
 			}
 			return t.Remember(ctx, req)
+		},
+	}
+}
+
+func (t *Toolkit) simulateRememberTool() Tool {
+	return Tool{
+		Name:        "simulate_remember",
+		Description: "Dry-run a remember command inside a rolled-back transaction to preview diffs and events without committing state.",
+		InputSchema: json.RawMessage(`{"type":"object","required":["entity","op"],"properties":{"entity":{"type":"string"},"op":{"type":"string","enum":["create","update","upsert","delete"]},"aggId":{"type":"string"},"payload":{"type":"object"},"expectedVersion":{"type":"integer"}}}`),
+		Handler: func(ctx context.Context, args json.RawMessage) (any, error) {
+			var req RememberRequest
+			if err := json.Unmarshal(args, &req); err != nil {
+				return nil, fmt.Errorf("agent: simulate_remember args: %w", err)
+			}
+			return t.SimulateRemember(ctx, req)
 		},
 	}
 }

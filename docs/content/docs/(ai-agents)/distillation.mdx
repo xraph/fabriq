@@ -351,3 +351,49 @@ These counters ride the same Prometheus registry as the rest of fabriq's
 metrics. A high `shortcircuit_total` relative to `summaries_total` is healthy —
 it means the debounce and Merkle gates are doing their job and LLM calls are
 minimal.
+
+## Incremental rollups, deduplication, and graph clustering
+
+The `proj:distill` worker calls `Distiller.RollupDirty(ctx, dirtyL0IDs)`, skipping untouched L1 scopes so editing one row in `site-1` never re-summarizes `site-2`. Set `DistillConfig.NearDupHammingBits` above 0 to reuse summaries for near-duplicate guarded text inside each tenant.
+
+You can swap the default SimHash clusterer for `agent.NewGraphClusterer(fab, reg, fallback)`. It runs engine-neutral openCypher traversals through `query.GraphQuerier`, so it works identically on FalkorDB and Postgres `pggraph`, and falls back to `SimHashClusterer` when no graph store is configured.
+
+## Epistemic digests and incremental re-grounding
+
+Wrap narrative summaries with `EpistemicDigest` (`FormatEpistemicDigest` and `ParseEpistemicDigest`) to store structured claims, z-score anomalies, contradictions, and `entity:id@vN` citations in CAS. Check those citations against the authoritative database with `agent.VerifyCitations(ctx, fab, reg, citations)`.
+
+For multi-turn agents, `Session.Reground` fetches only digest nodes that changed or disappeared since the last cursor:
+
+```go
+sess := tk.NewSession()
+delta, err := sess.Reground(ctx, agent.RegroundRequest{Scope: "site-42", Budget: 2000})
+```
+
+The same contract is exposed at `POST /api/v1/reground`, `client.reground(...)` in Python and `@fabriq-ai/client`, and `useReground(client)` in `@fabriq-ai/react`.
+
+## Multi-modal synthesis and playbooks
+
+You can distill content outside standard entity rows with three helpers in `core/agent`:
+
+- `Distiller.DistillDocument(ctx, doc)` distills standalone documents and links `folder` plus custom scopes.
+- `Distiller.DistillQuantitativeScope(ctx, scopeName, scopeID, signals)` computes mean, stddev, min, max, trend delta, and z-score outliers into an `EpistemicDigest` parented to the scope.
+- `SynthesizeHistoryDiff(entity, id, revisions)` emits bi-temporal `EpistemicClaim` entries with `ValidFrom`, citations, and `SupersededBy`.
+- `ConsolidatePlaybooks(ctx, sum, guard, traces, minOccurrences)` groups recurring agent traces into citation-grounded `ProceduralPlaybook` entries while honoring `Guard` fail-closed.
+
+## Blue-green shadow lenses
+
+Use shadow lenses to test a new prompt, budget, or summarizer model without disrupting live recall:
+
+```go
+_, err := d.BuildLens(ctx, agent.DistillLens{
+    Name:        "security",
+    FocusPrompt: "Highlight open exposures and credential risks.",
+    Budget:      200,
+    Summarizer:  myModel,
+})
+outline, err := tk.MapLens(ctx, "security", agent.MapRequest{})
+view, err := tk.DigestLens(ctx, "security", agent.TenantRootID())
+report, err := d.PromoteLens(ctx, "security")
+```
+
+Shadow nodes live under `lens:<name>:*` and stay filtered out of live `Rollup`, `Map`, `Resolve`, and `Recall`. `PromoteLens` copies summary hashes, hierarchy links, and vectors into the live tree with zero extra summarizer or embedder calls, then prunes obsolete live nodes and cleans up the shadow tree.

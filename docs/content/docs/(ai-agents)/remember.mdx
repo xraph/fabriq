@@ -58,6 +58,21 @@ errors:
   [dynamic entities](/docs/dynamic-entities) — so an agent only ever sends JSON.
 </Callout>
 
+## Dry-run previews with `SimulateRemember`
+
+When you want an agent to preview a write before committing it, call `tk.SimulateRemember` (or the `simulate_remember` MCP tool):
+
+```go
+sim, err := tk.SimulateRemember(ctx, agent.RememberRequest{
+    Entity:  "note",
+    Op:      "create",
+    AggID:   "preview-1",
+    Payload: []byte(`{"title":"Pump 7 maintenance","body":"replace seal"}`),
+})
+```
+
+`SimulateRemember` enforces `WritePolicy` and payload validation first, then executes inside a rolled-back transaction via `CommandSimulator` (`command.Executor.Simulate`). It returns `sim.Diffs` and `sim.Events` while committing zero rows or outbox events.
+
 ## Auto-indexing on write
 
 Declare which fields of an entity are embeddable with an `EmbedSpec` decorator

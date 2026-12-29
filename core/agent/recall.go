@@ -333,6 +333,9 @@ func (t *Toolkit) vectorChannel(ctx context.Context, req RecallRequest, k int) (
 			continue
 		}
 		for _, m := range matches {
+			if ent == DigestEntity && isLensNodeID(m.ID) {
+				continue
+			}
 			refs = append(refs, ref{Entity: ent, ID: m.ID})
 		}
 	}

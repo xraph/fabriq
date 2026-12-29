@@ -121,9 +121,24 @@ type RecallRequest struct {
 | Value | Behaviour |
 | --- | --- |
 | `AltAuto` (default, zero value) | Token budget drives descent: if the candidate entity rows fit within `Budget`, recall descends to raw entity rows (`AltEntity`); otherwise it climbs to the tenant-root digest summary (`AltTenant`). |
-| `AltEntity` | Raw entity rows only — digest items are dropped. |
-| `AltScope` | Scope/cluster digest summaries are kept; the entity rows they cover are dropped (when at least one digest is present). |
-| `AltTenant` | The tenant-root digest only; covered entity rows are dropped (when a digest is present). |
+| `AltEntity` | Raw entity rows only, dropping digest items. |
+| `AltScope` | Scope and cluster digest summaries stay; the entity rows they cover drop (when at least one digest is present). |
+| `AltTenant` | The tenant-root digest only; covered entity rows drop (when a digest is present). |
+| `AltFoveated` | Keeps the top `Config.FocalEntities` (default 3) raw entities verbatim while compressing peripheral rows into their L1 scope or cluster digests. Skips oversized middle items so smaller high-signal matches still fit. |
+
+When you set `Explain: true`, `ContextPack.Explanation` returns per-channel latencies, selected graph seeds, altitude decisions, exact budget drops (including skipped middle items in `AltFoveated` and `Config.SkipOversized` mode), and per-item RRF score breakdowns.
+
+Recall also hydrates digest summaries inline from CAS during packing, so budget estimates count real summary tokens. Graph expansion ranks neighbors with hub-penalized specificity weighting (`seedScore / log2(2 + fanOut)`), keeping rare causal neighbors ahead of high-degree hub noise.
+
+To turn a pack directly into prompt text or typed Go structs:
+
+```go
+md := pack.FormatMarkdown(agent.WithRegistry(reg))
+xml := pack.FormatXML(agent.WithRegistry(reg))
+assets, pack, err := agent.RecallAs[Asset](ctx, tk, req)
+```
+
+Over HTTP (`POST /api/v1/recall`), the Python SDK, `@fabriq-ai/client`, and `@fabriq-ai/react`, you can pass `altitude` as a string (`"auto"`, `"entity"`, `"scope"`, `"tenant"`, `"foveated"`) or integer, plus `format` (`"markdown"` or `"xml"`) to receive `pack.formatted`.
 
 In all non-`AltAuto` modes, a digest and any entity row it covers are **never
 both included** in the same `ContextPack`. If no digest items are present the

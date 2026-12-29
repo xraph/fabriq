@@ -18,6 +18,7 @@ from .models import (
     ListResponse,
     LiveDelta,
     RecallRequest,
+    RegroundDelta,
 )
 
 HEADER_BOOKMARK = "X-Fabriq-Bookmark"
@@ -171,6 +172,25 @@ class FabriqClient:
         payload = request.to_dict() if isinstance(request, RecallRequest) else dict(request)
         data, bm = self._post_json("/api/v1/recall", payload, bookmark=bookmark)
         return ContextPack.from_dict(data, bookmark=bm)
+
+    def reground(
+        self,
+        *,
+        cursor: str = "",
+        scope: str = "",
+        budget: int = 0,
+        bookmark: str | None = None,
+    ) -> RegroundDelta:
+        """Computes an incremental Merkle-diff context delta via POST /api/v1/reground."""
+        payload: dict[str, Any] = {}
+        if cursor:
+            payload["cursor"] = cursor
+        if scope:
+            payload["scope"] = scope
+        if budget > 0:
+            payload["budget"] = budget
+        data, _ = self._post_json("/api/v1/reground", payload, bookmark=bookmark)
+        return RegroundDelta.from_dict(data)
 
     def subscribe_sse(
         self,

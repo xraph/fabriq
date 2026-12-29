@@ -59,6 +59,32 @@ res, err := tk.Remember(ctx, agent.RememberRequest{
 deltas, err := tk.Watch(ctx, query.SubscribeScope{Entity: "asset", Scope: "tenant"})
 ```
 
+## One-line AI setup and local DX
+
+You can opt an entity into search, embeddings, and distillation in one call with `registry.AIFields`:
+
+```go
+reg.MustRegister(registry.EntitySpec{
+    Name:      "note",
+    Kind:      registry.KindAggregate,
+    Model:     (*Note)(nil),
+    GraphNode: "Note",
+    AI:        registry.AIFields("title", "body").WithScopes("site").WithBudget(200),
+})
+```
+
+For unit tests, `core/agent/agenttest` ships `NewBrain(reg)`, a zero-external-dependency in-memory stack with `LexicalEmbedder`, `StructuralSummarizer`, `PolicyGuard`, and `WriteAndSync`.
+
+To connect OpenAI, Ollama, vLLM, or LiteLLM, use `adapters/openai` (stdlib only, no extra SDK). On `fabriq dev` and `fabriq serve`, setting `FABRIQ_OPENAI_EMBED_MODEL` or `FABRIQ_OPENAI_MODEL` (plus optional `FABRIQ_OPENAI_BASE_URL`, `FABRIQ_OPENAI_API_KEY`, and `FABRIQ_OPENAI_DIMS`, defaulting to 768) wires `forgeext.WithEmbedder`, `forgeext.WithSummarizer`, and `adminapi.WithEmbedder` automatically.
+
+Inspect your setup from the CLI:
+
+```bash
+fabriq ai doctor
+fabriq ai tree --tenant acme --scope site-42
+fabriq ai mcp-stdio --tenant acme
+```
+
 ## What it does
 
 <Cards>

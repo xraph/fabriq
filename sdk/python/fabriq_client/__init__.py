@@ -7,6 +7,7 @@ from .models import (
     CommandResult,
     ContextItem,
     ContextPack,
+    DigestDelta,
     FabriqError,
     FilterCond,
     GetResponse,
@@ -14,6 +15,7 @@ from .models import (
     ListResponse,
     LiveDelta,
     RecallRequest,
+    RegroundDelta,
 )
 
 __all__ = [
@@ -22,6 +24,7 @@ __all__ = [
     "CommandResult",
     "ContextItem",
     "ContextPack",
+    "DigestDelta",
     "FabriqClient",
     "FabriqError",
     "FilterCond",
@@ -31,5 +34,6 @@ __all__ = [
     "LiveDelta",
     "LiveWindow",
     "RecallRequest",
+    "RegroundDelta",
     "iter_sse_events",
 ]
