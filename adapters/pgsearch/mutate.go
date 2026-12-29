@@ -41,16 +41,20 @@ func (a *Adapter) ApplyMutations(ctx context.Context, target string, muts []proj
 		switch mut := m.(type) {
 		case projection.DocIndex:
 			targetIndex := registry.SearchIndexVersioned(tenantID, mut.Index, version)
-			raw, merr := json.Marshal(mut.Doc)
+			doc := mut.Doc
+			if doc == nil {
+				doc = map[string]any{}
+			}
+			raw, merr := json.Marshal(doc)
 			if merr != nil {
 				return fmt.Errorf("fabriq: pgsearch marshal doc %s: %w", mut.ID, merr)
 			}
 			var scopeID *string
-			if s, ok := mut.Doc[registry.ColumnScope].(string); ok && s != "" {
+			if s, ok := doc[registry.ColumnScope].(string); ok && s != "" {
 				scopeCopy := s
 				scopeID = &scopeCopy
 			}
-			text := extractSearchText(a.reg, mut.Index, mut.Doc)
+			text := extractSearchText(a.reg, mut.Index, doc)
 			stmts = append(stmts, statement{
 				sql: `INSERT INTO fabriq_pg_search_docs (tenant_id, target_index, doc_id, version, scope_id, doc, search_vec, updated_at)
 					  VALUES ($1, $2, $3, $4, $5, $6::jsonb, to_tsvector($7::regconfig, $8), now())

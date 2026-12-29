@@ -282,7 +282,8 @@ func (a *Adapter) FlipAliases(_ context.Context, _ string, _, newVersion int) er
 }
 
 // DropTarget deletes indexed documents belonging to the given target index (or
-// version suffix such as "v1").
+// version tag such as "v1", expanded across each searchable entity in the
+// registry without LIKE wildcard matching).
 func (a *Adapter) DropTarget(ctx context.Context, target string) error {
 	tenantID, err := tenant.Require(ctx)
 	if err != nil {
@@ -291,9 +292,32 @@ func (a *Adapter) DropTarget(ctx context.Context, target string) error {
 	if target == "" {
 		return fmt.Errorf("fabriq: pgsearch DropTarget requires a non-empty target")
 	}
+	if strings.HasPrefix(target, "v") {
+		version, verr := parseTargetVersion(target)
+		if verr != nil || version < 1 {
+			return fmt.Errorf("fabriq: invalid pgsearch target %q", target)
+		}
+		var stmts []statement
+		if a.reg != nil {
+			for _, ent := range a.reg.All() {
+				if ent.Spec.Search.Index == "" {
+					continue
+				}
+				idx := registry.SearchIndexVersioned(tenantID, ent.Spec.Search.Index, version)
+				stmts = append(stmts, statement{
+					sql:  `DELETE FROM fabriq_pg_search_docs WHERE tenant_id = $1 AND target_index = $2`,
+					args: []any{tenantID, idx},
+				})
+			}
+		}
+		if len(stmts) == 0 {
+			return nil
+		}
+		return a.db.ExecInTenant(ctx, tenantID, "", stmts)
+	}
 	stmt := statement{
-		sql:  `DELETE FROM fabriq_pg_search_docs WHERE tenant_id = $1 AND (target_index = $2 OR target_index LIKE $3)`,
-		args: []any{tenantID, target, "%_" + target},
+		sql:  `DELETE FROM fabriq_pg_search_docs WHERE tenant_id = $1 AND target_index = $2`,
+		args: []any{tenantID, target},
 	}
 	return a.db.ExecInTenant(ctx, tenantID, "", []statement{stmt})
 }

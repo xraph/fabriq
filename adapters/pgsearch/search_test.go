@@ -246,3 +246,54 @@ func TestAggregateVersionsDropFlipPingClose(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 }
+
+func TestDropTarget_VersionTagUsesExactPerEntityIndex(t *testing.T) {
+	fdb := &fakeDB{}
+	reg := testReg(t)
+	a := newWithDB(fdb, reg)
+	ctx := tenant.MustWithTenant(context.Background(), "acme")
+
+	if err := a.DropTarget(ctx, "v1"); err != nil {
+		t.Fatalf("DropTarget: %v", err)
+	}
+	if len(fdb.execs) == 0 {
+		t.Fatal("expected exact DELETE statements per searchable entity")
+	}
+	for _, ex := range fdb.execs {
+		if strings.Contains(ex.sql, "LIKE") {
+			t.Fatalf("DropTarget must not use LIKE wildcard matching:\n%s", ex.sql)
+		}
+		if !strings.Contains(ex.sql, "target_index = $2") {
+			t.Fatalf("DropTarget SQL must match exact target_index:\n%s", ex.sql)
+		}
+	}
+	// Verify concrete index name also works cleanly without LIKE.
+	fdb.execs = nil
+	if err := a.DropTarget(ctx, "fabriq_acme_assets_v1"); err != nil {
+		t.Fatalf("DropTarget concrete: %v", err)
+	}
+	if len(fdb.execs) != 1 || strings.Contains(fdb.execs[0].sql, "LIKE") {
+		t.Fatalf("unexpected concrete DropTarget execs: %+v", fdb.execs)
+	}
+}
+
+func TestApplyMutations_NilDocMarshalsEmptyObject(t *testing.T) {
+	fdb := &fakeDB{}
+	a := newWithDB(fdb, testReg(t))
+	ctx := tenant.MustWithTenant(context.Background(), "acme")
+
+	err := a.ApplyMutations(ctx, "", []projection.Mutation{
+		projection.DocIndex{Index: "assets", ID: "A9", Version: 1, Doc: nil},
+	})
+	if err != nil {
+		t.Fatalf("ApplyMutations: %v", err)
+	}
+	if len(fdb.execs) != 1 {
+		t.Fatalf("execs = %d, want 1", len(fdb.execs))
+	}
+	// fakeDB prepends tenantID, so args are: tenantID, tenantID, targetIndex, docID, version, scopeID, rawJSON, regConfig, text.
+	raw, ok := fdb.execs[0].args[6].(string)
+	if !ok || raw != "{}" {
+		t.Fatalf("nil Doc marshaled as %#v, want \"{}\"", fdb.execs[0].args[6])
+	}
+}
