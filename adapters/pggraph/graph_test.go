@@ -243,3 +243,79 @@ func TestAggregateVersionsDropPingClose(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 }
+
+func TestTranslateCypher_ExactHopDistinctUndirectedUntyped(t *testing.T) {
+	t.Run("exact_hop_count", func(t *testing.T) {
+		sql, args, err := translateCypher("acme", "tenant_acme",
+			`MATCH (a:Asset)-[:CHILD_OF*2]->(b:Asset) RETURN a.id`, nil)
+		if err != nil {
+			t.Fatalf("translateCypher: %v", err)
+		}
+		if !strings.Contains(sql, "WITH RECURSIVE") {
+			t.Fatalf("expected WITH RECURSIVE:\n%s", sql)
+		}
+		twos := 0
+		for _, arg := range args {
+			if n, ok := arg.(int); ok && n == 2 {
+				twos++
+			}
+			if n, ok := arg.(int); ok && n == 16 {
+				t.Fatalf("exact hop *2 must not bind maxHops=16; args=%v", args)
+			}
+		}
+		if twos < 2 {
+			t.Fatalf("expected both minHops=2 and maxHops=2 in args, got %v", args)
+		}
+	})
+
+	t.Run("return_distinct", func(t *testing.T) {
+		sql, _, err := translateCypher("acme", "tenant_acme",
+			`MATCH (n:Asset {id: $id})-[:CHILD_OF]->(m:Asset) RETURN DISTINCT m.id ORDER BY m.id`,
+			map[string]any{"id": "A1"})
+		if err != nil {
+			t.Fatalf("translateCypher: %v", err)
+		}
+		if !strings.Contains(sql, "SELECT DISTINCT ") {
+			t.Fatalf("expected SELECT DISTINCT in SQL:\n%s", sql)
+		}
+	})
+
+	t.Run("undirected_typed_edge", func(t *testing.T) {
+		sql, _, err := translateCypher("acme", "tenant_acme",
+			`MATCH (n:Asset {id: $id})-[:SIMILAR]-(m:Asset) RETURN m.id`,
+			map[string]any{"id": "A1"})
+		if err != nil {
+			t.Fatalf("translateCypher: %v", err)
+		}
+		if !strings.Contains(sql, "OR") || !strings.Contains(sql, "e.from_id = m.node_id") {
+			t.Fatalf("expected bidirectional join condition in SQL:\n%s", sql)
+		}
+	})
+
+	t.Run("undirected_untyped_edge", func(t *testing.T) {
+		sql, _, err := translateCypher("acme", "tenant_acme",
+			`MATCH (n {id: $id})-[r]-(m) RETURN m.id`,
+			map[string]any{"id": "A1"})
+		if err != nil {
+			t.Fatalf("translateCypher: %v", err)
+		}
+		if strings.Contains(sql, "e.rel_type =") {
+			t.Fatalf("untyped edge must not filter on e.rel_type:\n%s", sql)
+		}
+		if !strings.Contains(sql, "OR") {
+			t.Fatalf("expected bidirectional join condition in SQL:\n%s", sql)
+		}
+	})
+
+	t.Run("undirected_varlen_edge", func(t *testing.T) {
+		sql, _, err := translateCypher("acme", "tenant_acme",
+			`MATCH (n {id: $id})-[*1..2]-(m) RETURN m.id`,
+			map[string]any{"id": "A1"})
+		if err != nil {
+			t.Fatalf("translateCypher: %v", err)
+		}
+		if !strings.Contains(sql, "WITH RECURSIVE") || !strings.Contains(sql, "bi_edges") {
+			t.Fatalf("expected bidirectional recursive CTE:\n%s", sql)
+		}
+	})
+}

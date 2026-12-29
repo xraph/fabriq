@@ -11,6 +11,8 @@ import (
 
 	"github.com/xraph/forge"
 	"github.com/xraph/forge/cli"
+
+	"github.com/xraph/fabriq/forgeext"
 )
 
 func TestDevCommand_Registered(t *testing.T) {
@@ -128,5 +130,14 @@ func TestExecuteDev_MigrateToggleAndRun(t *testing.T) {
 	}
 	if ranApp == nil {
 		t.Fatal("devRunApp was not called")
+	}
+}
+
+func TestLoadConfig_PostgresNativeFallbackEnv(t *testing.T) {
+	t.Setenv("FABRIQ_POSTGRES_NATIVE_FALLBACK", "true")
+	app := forge.NewApp(appConfigForTest(t.TempDir()))
+	cfg := forgeext.LoadConfig(app.Config(), "")
+	if !cfg.Postgres.NativeFallback {
+		t.Fatalf("expected FABRIQ_POSTGRES_NATIVE_FALLBACK=true to bind Postgres.NativeFallback, got %+v", cfg.Postgres)
 	}
 }

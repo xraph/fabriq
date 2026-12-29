@@ -136,33 +136,33 @@ func (p *pgStore) Append(ctx context.Context, tenantID, eventID string, raw []by
 
 	mainStream := registry.StreamKey()
 	var mainSeq int64
-	if err = tx.QueryRow(ctx,
+	if qerr := tx.QueryRow(ctx,
 		`INSERT INTO fabriq_pg_streams (channel, tenant_id, event_id, envelope) VALUES ($1, $2, $3, $4::jsonb) RETURNING seq`,
 		mainStream, tenantID, eventID, string(raw),
-	).Scan(&mainSeq); err != nil {
-		return 0, err
+	).Scan(&mainSeq); qerr != nil {
+		return 0, qerr
 	}
-	if _, err = tx.Exec(ctx, `SELECT pg_notify($1, $2)`, notifyChannel, mainStream); err != nil {
-		return 0, err
+	if _, eerr := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, notifyChannel, mainStream); eerr != nil {
+		return 0, eerr
 	}
 
 	seen := map[string]struct{}{mainStream: {}}
 	for _, ch := range channels {
-		if _, err = tx.Exec(ctx,
+		if _, eerr := tx.Exec(ctx,
 			`INSERT INTO fabriq_pg_streams (channel, tenant_id, event_id, envelope) VALUES ($1, $2, $3, $4::jsonb)`,
 			ch, tenantID, eventID, string(raw),
-		); err != nil {
-			return 0, err
+		); eerr != nil {
+			return 0, eerr
 		}
 		if _, dup := seen[ch]; !dup {
 			seen[ch] = struct{}{}
-			if _, err = tx.Exec(ctx, `SELECT pg_notify($1, $2)`, notifyChannel, ch); err != nil {
-				return 0, err
+			if _, eerr := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, notifyChannel, ch); eerr != nil {
+				return 0, eerr
 			}
 		}
 	}
-	if err = tx.Commit(); err != nil {
-		return 0, err
+	if cerr := tx.Commit(); cerr != nil {
+		return 0, cerr
 	}
 	return mainSeq, nil
 }

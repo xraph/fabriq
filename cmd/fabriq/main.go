@@ -4,6 +4,7 @@
 //
 //	fabriq                        serve (default): run the background plane
 //	fabriq serve|start|run        same, explicit
+//	fabriq dev                    local single-DSN worker + admin API (Postgres-native planes)
 //	fabriq migrate up|down|status grove migrations (advisory-locked)
 //	fabriq inspect registry|state dump entity specs / projection state
 //	fabriq rebuild                blue-green projection rebuild

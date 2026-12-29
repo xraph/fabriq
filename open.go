@@ -1131,18 +1131,12 @@ func (s *Stores) graphAdapter() graphBackend {
 
 // EventPublisher returns the active event publisher (Redis or Postgres-native).
 func (s *Stores) EventPublisher() event.Publisher {
-	if a := s.streamAdapter(); a != nil {
-		return a
-	}
-	return nil
+	return s.streamAdapter()
 }
 
 // EventSource returns the active event consumer source (Redis or Postgres-native).
 func (s *Stores) EventSource() projection.Source {
-	if a := s.streamAdapter(); a != nil {
-		return a
-	}
-	return nil
+	return s.streamAdapter()
 }
 
 // StreamConfigured reports whether an event stream backend is available.
