@@ -5,6 +5,7 @@
 package schemadiff
 
 import (
+	"go/token"
 	"regexp"
 	"strings"
 )
@@ -19,6 +20,10 @@ const (
 var identPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 
 func validIdent(s string) bool { return identPattern.MatchString(s) }
+
+func validGoIdent(s string) bool { return token.IsIdentifier(s) && !token.IsKeyword(s) }
+
+var pgCastPattern = regexp.MustCompile(`^(.*)::\s*[a-zA-Z_][a-zA-Z0-9_ ]*(\[\])?$`)
 
 // Schema is a canonical, engine-neutral snapshot of relational tables.
 type Schema struct {
@@ -235,7 +240,108 @@ func NormalizeType(raw string) string {
 	}
 }
 
-// NormalizeDefault trims surrounding whitespace from a SQL default expression.
+// NormalizeDefault canonicalizes common Postgres default expressions so
+// information_schema defaults (e.g. ”::text, ('open'::character varying),
+// FALSE, NOW()) compare equal to migration/tag expressions.
 func NormalizeDefault(raw string) string {
-	return strings.TrimSpace(raw)
+	s := unwrapOuterParens(strings.TrimSpace(raw))
+	if m := pgCastPattern.FindStringSubmatch(s); m != nil {
+		base := strings.TrimSpace(m[1])
+		if isSimpleLiteral(base) {
+			s = unwrapOuterParens(base)
+		}
+	}
+	switch strings.ToLower(s) {
+	case "true", "false", "null", "now()", "current_timestamp":
+		return strings.ToLower(s)
+	default:
+		return s
+	}
+}
+
+// NormalizePredicate canonicalizes SQL index WHERE predicates by trimming
+// whitespace, collapsing internal whitespace runs, and unwrapping balanced
+// outer parentheses added by Postgres pg_indexes.
+func NormalizePredicate(raw string) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	return strings.TrimSpace(unwrapOuterParens(s))
+}
+
+func unwrapOuterParens(s string) string {
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		depth := 0
+		inQuote := false
+		wrapsWhole := true
+		for i := 0; i < len(s); i++ {
+			ch := s[i]
+			if inQuote {
+				if ch == '\'' {
+					if i+1 < len(s) && s[i+1] == '\'' {
+						i++
+						continue
+					}
+					inQuote = false
+				}
+				continue
+			}
+			switch ch {
+			case '\'':
+				inQuote = true
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 && i < len(s)-1 {
+					wrapsWhole = false
+				}
+			}
+			if !wrapsWhole {
+				break
+			}
+		}
+		if !wrapsWhole || depth != 0 || inQuote {
+			break
+		}
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func isSimpleLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.EqualFold(s, "null") || strings.EqualFold(s, "true") || strings.EqualFold(s, "false") {
+		return true
+	}
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		for i := 1; i < len(s)-1; i++ {
+			if s[i] == '\'' {
+				if i+1 < len(s)-1 && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				return false
+			}
+		}
+		return true
+	}
+	start := 0
+	if s[0] == '-' || s[0] == '+' {
+		start = 1
+	}
+	if start >= len(s) {
+		return false
+	}
+	dotSeen := false
+	for i := start; i < len(s); i++ {
+		if s[i] == '.' && !dotSeen {
+			dotSeen = true
+			continue
+		}
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

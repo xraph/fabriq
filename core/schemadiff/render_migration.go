@@ -35,6 +35,9 @@ func RenderMigration(plan Plan, opts RenderOptions) ([]byte, error) {
 	if opts.Package == "" {
 		opts.Package = "migrations"
 	}
+	if !validGoIdent(opts.Package) {
+		return nil, fmt.Errorf("schemadiff: invalid package name %q", opts.Package)
+	}
 	if opts.Name == "" {
 		return nil, fmt.Errorf("schemadiff: migration name is required")
 	}
@@ -45,7 +48,7 @@ func RenderMigration(plan Plan, opts RenderOptions) ([]byte, error) {
 	if varName == "" {
 		varName = "migration" + sanitizeAlnum(opts.Version) + toPascal(opts.Name)
 	}
-	if !validIdent(varName) {
+	if !validGoIdent(varName) {
 		return nil, fmt.Errorf("schemadiff: invalid migration variable name %q", varName)
 	}
 
