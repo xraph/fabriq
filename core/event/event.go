@@ -11,6 +11,7 @@ package event
 import (
 	"crypto/rand"
 	"encoding/json"
+	"slices"
 	"sync"
 	"time"
 
@@ -56,6 +57,36 @@ type Envelope struct {
 
 	// Traceparent is the W3C traceparent active when the command executed.
 	Traceparent string `json:"traceparent,omitempty"`
+
+	// ChangedFields names the columns modified by the command (populated for
+	// OpPatch). Empty means a full-image change where consumers must assume any
+	// field may have changed.
+	ChangedFields []string `json:"changed_fields,omitempty"`
+
+	// ActorID identifies the principal that initiated the command.
+	ActorID string `json:"actor_id,omitempty"`
+
+	// CausationID identifies the immediate upstream event or command that caused
+	// this event.
+	CausationID string `json:"causation_id,omitempty"`
+
+	// CorrelationID links events belonging to the same workflow or request.
+	CorrelationID string `json:"correlation_id,omitempty"`
+}
+
+// TouchesAny reports whether this event may have modified at least one column
+// in fields. Empty fields (unfiltered consumer) or empty ChangedFields
+// (full-image or legacy event) conservatively return true.
+func (e Envelope) TouchesAny(fields []string) bool {
+	if len(fields) == 0 || len(e.ChangedFields) == 0 {
+		return true
+	}
+	for _, f := range fields {
+		if slices.Contains(e.ChangedFields, f) {
+			return true
+		}
+	}
+	return false
 }
 
 // entropy is a monotonic ULID source: IDs minted in-process are strictly

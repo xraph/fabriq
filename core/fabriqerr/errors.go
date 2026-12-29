@@ -17,6 +17,10 @@ var (
 	// ErrVersionConflict: optimistic-concurrency mismatch.
 	ErrVersionConflict = errors.New("fabriq: version conflict")
 
+	// ErrConflict: generic write conflict (for example, an idempotency key
+	// reused with a different command payload).
+	ErrConflict = errors.New("fabriq: conflict")
+
 	// ErrProjectionLag: WaitForProjection deadline expired.
 	ErrProjectionLag = errors.New("fabriq: projection lagging")
 

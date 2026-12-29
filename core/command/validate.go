@@ -13,12 +13,14 @@ import (
 // preparedCommand is a validated command with its registry entity and
 // column-keyed payload values, ready to apply inside the transaction.
 type preparedCommand struct {
-	cmd      Command
-	entity   *registry.Entity
-	tenantID string
-	scopeID  string
-	aggID    string
-	vals     map[string]any // nil for deletes
+	cmd         Command
+	entity      *registry.Entity
+	tenantID    string
+	scopeID     string
+	aggID       string
+	vals        map[string]any // nil for deletes and patches (merged in tx)
+	patch       map[string]any // populated for OpPatch
+	payloadHash string         // populated when IdempotencyKey is set
 }
 
 // prepare performs all pre-transaction validation: registry lookup, kind
@@ -45,48 +47,65 @@ func (x *Executor) prepare(ctx context.Context, cmd Command) (*preparedCommand, 
 		if p.aggID == "" {
 			p.aggID = event.NewID()
 		}
-	case OpUpdate, OpDelete, OpUpsert:
+	case OpUpdate, OpDelete, OpUpsert, OpPatch:
 		if p.aggID == "" {
-			return nil, fmt.Errorf("fabriq: %s requires AggID", cmd.Op.Verb())
+			return nil, fmt.Errorf("fabriq: %s requires AggID", opName(cmd.Op))
 		}
 	default:
 		return nil, fmt.Errorf("fabriq: unknown op %d", cmd.Op)
 	}
 
-	if cmd.Op == OpDelete {
+	switch cmd.Op {
+	case OpDelete:
 		if cmd.Payload != nil {
 			return nil, fmt.Errorf("fabriq: delete must not carry a payload")
 		}
-		return p, nil
+		if cmd.Patch != nil {
+			return nil, fmt.Errorf("fabriq: delete must not carry a patch")
+		}
+	case OpPatch:
+		patchVals, perr := preparePatch(ent, cmd)
+		if perr != nil {
+			return nil, perr
+		}
+		p.patch = patchVals
+	default:
+		if cmd.Payload == nil {
+			return nil, fmt.Errorf("fabriq: %s requires a payload", cmd.Op.Verb())
+		}
+		vals, verr := ent.Binding.ValuesByColumn(cmd.Payload)
+		if verr != nil {
+			return nil, verr
+		}
+		// Tenant forgery check: a payload may leave tenant_id empty (it will be
+		// stamped) but must never carry a different tenant.
+		if v, hasTenant := vals[registry.ColumnTenant].(string); hasTenant && v != "" && v != tenantID {
+			return nil, fmt.Errorf("fabriq: payload tenant_id %q does not match context tenant %q", v, tenantID)
+		}
+		if rerr := validateRequired(ent, vals); rerr != nil {
+			return nil, rerr
+		}
+		skipTypes := cmd.SkipTypeCheck || (ent.Spec.Schema != nil && ent.Spec.Schema.NoTypeCheck)
+		if !skipTypes {
+			if cerr := registry.CoerceRow(ent, vals); cerr != nil {
+				return nil, cerr
+			}
+		}
+		if ent.Spec.Validate != nil {
+			if iverr := ent.Spec.Validate(vals); iverr != nil {
+				return nil, fmt.Errorf("fabriq: entity %q validation: %w", ent.Spec.Name, iverr)
+			}
+		}
+		p.vals = vals
 	}
 
-	if cmd.Payload == nil {
-		return nil, fmt.Errorf("fabriq: %s requires a payload", cmd.Op.Verb())
-	}
-	vals, err := ent.Binding.ValuesByColumn(cmd.Payload)
-	if err != nil {
-		return nil, err
-	}
-	// Tenant forgery check: a payload may leave tenant_id empty (it will be
-	// stamped) but must never carry a different tenant.
-	if v, ok := vals[registry.ColumnTenant].(string); ok && v != "" && v != tenantID {
-		return nil, fmt.Errorf("fabriq: payload tenant_id %q does not match context tenant %q", v, tenantID)
-	}
-	if err := validateRequired(ent, vals); err != nil {
-		return nil, err
-	}
-	skipTypes := cmd.SkipTypeCheck || (ent.Spec.Schema != nil && ent.Spec.Schema.NoTypeCheck)
-	if !skipTypes {
-		if err := registry.CoerceRow(ent, vals); err != nil {
-			return nil, err
+	if cmd.IdempotencyKey != "" {
+		hash, herr := commandPayloadHash(p)
+		if herr != nil {
+			return nil, herr
 		}
+		p.payloadHash = hash
 	}
-	if ent.Spec.Validate != nil {
-		if err := ent.Spec.Validate(vals); err != nil {
-			return nil, fmt.Errorf("fabriq: entity %q validation: %w", ent.Spec.Name, err)
-		}
-	}
-	p.vals = vals
 	return p, nil
 }
 
@@ -109,11 +128,17 @@ func validateRequired(ent *registry.Entity, vals map[string]any) error {
 // forced: id, tenant_id and version always come from the executor, never
 // from the caller.
 func (p *preparedCommand) stampedValues(version int64) map[string]any {
+	return stampRow(p, p.vals, version)
+}
+
+// stampRow returns a shallow copy of vals with id, tenant_id, version, and
+// optional scope_id forced from p. Returns nil for deletes.
+func stampRow(p *preparedCommand, vals map[string]any, version int64) map[string]any {
 	if p.cmd.Op == OpDelete {
 		return nil
 	}
-	out := make(map[string]any, len(p.vals))
-	for k, v := range p.vals {
+	out := make(map[string]any, len(vals))
+	for k, v := range vals {
 		out[k] = v
 	}
 	out[registry.ColumnID] = p.aggID

@@ -332,3 +332,53 @@ func TestDistillSweeper_ConcurrentMarksAreRaceFree(t *testing.T) {
 		}
 	}
 }
+
+func TestDistillHandler_SkipsWhenChangedFieldsMissSourceAndScopeFields(t *testing.T) {
+	reg := distillReg(t)
+	w := fabriqtest.NewWorld(reg)
+	fab := fabriqtest.NewFabric(w)
+	cas := fabriqtest.NewFakeCAS()
+	d, err := agent.NewDistiller(fab, reg, stubEmb{}, fakeSum{}, nil, cas, agent.DistillConfig{VectorDims: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := newDistillSweeper(d, 5*time.Millisecond, 50*time.Millisecond, nil)
+	handle := distillHandler(context.Background(), sw)
+
+	env := event.Envelope{
+		TenantID:      "acme",
+		Aggregate:     "note",
+		AggID:         "n-skip",
+		Type:          "note.updated",
+		ChangedFields: []string{"unrelated"},
+		Payload:       json.RawMessage(`{"id":"n-skip","title":"Pump","body":"vibration","site_id":"s1"}`),
+	}
+	if err := handle("s-skip", env); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	sw.mu.Lock()
+	dirtyCount := len(sw.dirty["acme"])
+	sw.mu.Unlock()
+	if dirtyCount != 0 {
+		t.Fatalf("expected unrelated patch not to schedule distill, got %d dirty entries", dirtyCount)
+	}
+
+	// Patching a scope field (site_id) MUST schedule distillation.
+	envScope := env
+	envScope.ChangedFields = []string{"site_id"}
+	if err := handle("s-scope", envScope); err != nil {
+		t.Fatalf("handle scope patch: %v", err)
+	}
+	sw.mu.Lock()
+	dirtyCount = len(sw.dirty["acme"])
+	if tm := sw.timers["acme"]; tm != nil {
+		tm.Stop()
+	}
+	delete(sw.dirty, "acme")
+	delete(sw.timers, "acme")
+	delete(sw.deadline, "acme")
+	sw.mu.Unlock()
+	if dirtyCount != 1 {
+		t.Fatalf("expected scope-field patch to schedule distill, got %d dirty entries", dirtyCount)
+	}
+}

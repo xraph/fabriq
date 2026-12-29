@@ -90,6 +90,64 @@ func TestDecode_RejectsGarbage(t *testing.T) {
 	}
 }
 
+func TestCodec_CausalAndChangedFieldsRoundTripAndOmitEmpty(t *testing.T) {
+	in := validEnvelope()
+	in.ChangedFields = []string{"name", "note"}
+	in.ActorID = "user-42"
+	in.CausationID = "cmd-99"
+	in.CorrelationID = "req-7"
+
+	raw, err := event.Encode(in)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	out, err := event.Decode(raw)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if strings.Join(out.ChangedFields, ",") != "name,note" ||
+		out.ActorID != "user-42" ||
+		out.CausationID != "cmd-99" ||
+		out.CorrelationID != "req-7" {
+		t.Fatalf("round-trip mismatch: got %+v", out)
+	}
+
+	plain, err := event.Encode(validEnvelope())
+	if err != nil {
+		t.Fatalf("Encode plain: %v", err)
+	}
+	for _, key := range []string{`"changed_fields"`, `"actor_id"`, `"causation_id"`, `"correlation_id"`} {
+		if strings.Contains(string(plain), key) {
+			t.Fatalf("expected %s to be omitted when empty: %s", key, plain)
+		}
+	}
+}
+
+func TestEnvelope_TouchesAny(t *testing.T) {
+	cases := []struct {
+		name    string
+		changed []string
+		fields  []string
+		want    bool
+	}{
+		{"empty changed means full image", nil, []string{"title"}, true},
+		{"empty fields means unfiltered", []string{"status"}, nil, true},
+		{"single match", []string{"status", "title"}, []string{"title"}, true},
+		{"disjoint", []string{"status", "note"}, []string{"title", "body"}, false},
+		{"both empty", nil, nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnvelope()
+			env.ChangedFields = tc.changed
+			if got := env.TouchesAny(tc.fields); got != tc.want {
+				t.Fatalf("TouchesAny(%v) with ChangedFields=%v: got %v, want %v",
+					tc.fields, tc.changed, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestUpcasterChain_AppliesInOrderUpToLatest(t *testing.T) {
 	chain := event.NewUpcasterChain()
 	// v1 -> v2: rename "nm" to "name"

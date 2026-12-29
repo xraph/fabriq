@@ -53,6 +53,10 @@ func (ix *Indexer) embedSpec(entity string) *registry.EmbedSpec {
 // an envelope it will index from one IndexEvent would skip.
 func (ix *Indexer) Embeds(entity string) bool { return ix.embedSpec(entity) != nil }
 
+// EmbedSpecFor returns the EmbedSpec for entity, or nil when unknown or not
+// opted into embedding. Mirrors Distiller.DistillSpecFor.
+func (ix *Indexer) EmbedSpecFor(entity string) *registry.EmbedSpec { return ix.embedSpec(entity) }
+
 // embedTextFor builds the text to embed from a row's column values.
 func embedTextFor(spec *registry.EmbedSpec, vals map[string]any) string {
 	if spec.Text != nil {
