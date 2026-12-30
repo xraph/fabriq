@@ -21,6 +21,7 @@ type (
 	FakeRelational      = coretest.FakeRelational
 	FakeGraph           = coretest.FakeGraph
 	FakeNode            = coretest.FakeNode
+	FakeRel             = coretest.FakeRel
 	FakeSearch          = coretest.FakeSearch
 	FakeTS              = coretest.FakeTS
 	FakeVector          = coretest.FakeVector

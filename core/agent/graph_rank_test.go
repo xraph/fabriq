@@ -15,12 +15,19 @@ type paramRoutingGraph struct {
 }
 
 func (g *paramRoutingGraph) Query(_ context.Context, _ string, params map[string]any, into any) error {
-	id, _ := params["id"].(string)
 	out, ok := into.(*[]string)
 	if !ok {
 		return nil
 	}
-	*out = append((*out)[:0], g.bySeed[id]...)
+	*out = (*out)[:0]
+	if ids, ok := params["ids"].([]string); ok {
+		for _, id := range ids {
+			*out = append(*out, g.bySeed[id]...)
+		}
+		return nil
+	}
+	id, _ := params["id"].(string)
+	*out = append(*out, g.bySeed[id]...)
 	return nil
 }
 func (*paramRoutingGraph) TraverseAndHydrate(context.Context, string, map[string]any, any) error {

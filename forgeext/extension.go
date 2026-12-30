@@ -322,7 +322,7 @@ func (e *Extension) Ready(ctx context.Context) error {
 		return err
 	}
 	if stores.GraphConfigured() {
-		if err := stores.PingGraph(ctx); err != nil {
+		if err := stores.PingGraphReadiness(ctx); err != nil {
 			if stores.Falkor != nil {
 				return errors.New("fabriq: falkordb is not reachable")
 			}

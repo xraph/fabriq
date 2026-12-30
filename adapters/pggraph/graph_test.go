@@ -81,7 +81,11 @@ func testReg(t *testing.T) *registry.Registry {
 func TestTranslateCypher_AllGraphtestCases(t *testing.T) {
 	for _, tc := range graphtest.Cases() {
 		t.Run(tc.Name, func(t *testing.T) {
-			sql, args, err := translateCypher("acme", "tenant_acme", tc.Cypher, tc.Params)
+			params := tc.Params
+			if strings.Contains(tc.Cypher, "$scope") && params["scope"] == nil {
+				params = map[string]any{"scope": "plant-1"}
+			}
+			sql, args, err := translateCypher("acme", "tenant_acme", tc.Cypher, params)
 			if err != nil {
 				t.Fatalf("translateCypher(%q) failed: %v", tc.Cypher, err)
 			}

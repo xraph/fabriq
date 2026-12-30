@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/xraph/fabriq/core/event"
 	"github.com/xraph/fabriq/core/registry"
@@ -41,7 +42,7 @@ func GraphApplier(reg *registry.Registry) Applier {
 		verb := eventVerb(env.Type)
 
 		if verb == registry.VerbDeleted {
-			return []Mutation{NodeDelete{Label: ent.Spec.GraphNode, ID: env.AggID}}, nil
+			return []Mutation{NodeDelete{Label: ent.Spec.GraphNode, ID: env.AggID, Version: env.Version}}, nil
 		}
 		if verb != registry.VerbCreated && verb != registry.VerbUpdated {
 			return nil, nil
@@ -51,14 +52,36 @@ func GraphApplier(reg *registry.Registry) Applier {
 		if err != nil {
 			return nil, err
 		}
-		if env.ScopeID != "" {
-			props[registry.ColumnScope] = env.ScopeID
+		var nodeProps map[string]any
+		if len(ent.Spec.GraphProps) > 0 {
+			nodeProps = make(map[string]any, len(ent.Spec.GraphProps)+2)
+			for _, f := range ent.Spec.GraphProps {
+				if v, present := props[f]; present {
+					nodeProps[f] = v
+				}
+			}
+			nodeProps[registry.ColumnVersion] = env.Version
+		} else {
+			nodeProps = make(map[string]any, len(props)+2)
+			for k, v := range props {
+				nodeProps[k] = v
+			}
+			if _, present := nodeProps[registry.ColumnVersion]; !present {
+				nodeProps[registry.ColumnVersion] = env.Version
+			}
 		}
+		if scope := resolvedScope(env, props); scope != "" {
+			nodeProps[registry.ColumnScope] = scope
+		} else {
+			delete(nodeProps, registry.ColumnScope)
+		}
+		nodeProps = sanitizeGraphProps(nodeProps)
+
 		muts := make([]Mutation, 0, 1+len(ent.Spec.Edges))
 		muts = append(muts, NodeUpsert{
 			Label:   ent.Spec.GraphNode,
 			ID:      env.AggID,
-			Props:   props,
+			Props:   nodeProps,
 			Version: env.Version,
 		})
 		for _, edge := range ent.Spec.Edges {
@@ -87,8 +110,15 @@ func GraphApplier(reg *registry.Registry) Applier {
 
 func reifiedEdgeMutations(ent *registry.Entity, env event.Envelope) ([]Mutation, error) {
 	verb := eventVerb(env.Type)
+	spec := ent.Spec.GraphEdge
 	if verb == registry.VerbDeleted {
-		return []Mutation{RelDelete{ID: env.AggID, Version: env.Version}}, nil
+		return []Mutation{RelDelete{
+			ID:        env.AggID,
+			Entity:    env.Aggregate,
+			FromLabel: spec.SourceLabel,
+			ToLabel:   spec.TargetLabel,
+			Version:   env.Version,
+		}}, nil
 	}
 	if verb != registry.VerbCreated && verb != registry.VerbUpdated {
 		return nil, nil
@@ -97,23 +127,88 @@ func reifiedEdgeMutations(ent *registry.Entity, env event.Envelope) ([]Mutation,
 	if err != nil {
 		return nil, err
 	}
-	spec := ent.Spec.GraphEdge
 	relType := stringProp(props, spec.TypeField)
 	from := stringProp(props, spec.SourceField)
 	to := stringProp(props, spec.TargetField)
 	if relType == "" || from == "" || to == "" {
 		return nil, fmt.Errorf("fabriq: entity %q reified edge missing type/source/target", env.Aggregate)
 	}
-	relProps := make(map[string]any, len(spec.PropFields))
+	relProps := make(map[string]any, len(spec.PropFields)+1)
 	for _, f := range spec.PropFields {
 		if v, ok := props[f]; ok {
 			relProps[f] = v
 		}
 	}
+	if scope := resolvedScope(env, props); scope != "" {
+		relProps[registry.ColumnScope] = scope
+	}
+	relProps = sanitizeGraphProps(relProps)
 	return []Mutation{RelUpsert{
-		ID: env.AggID, Type: relType, FromLabel: spec.SourceLabel, FromID: from,
+		ID: env.AggID, Entity: env.Aggregate, Type: relType, FromLabel: spec.SourceLabel, FromID: from,
 		ToLabel: spec.TargetLabel, ToID: to, Props: relProps, Version: env.Version,
 	}}, nil
+}
+
+// sanitizeGraphProps converts property values that openCypher engines cannot
+// store natively (maps, structs, nested slices, timestamps) into portable
+// scalars or JSON strings.
+func sanitizeGraphProps(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return m
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = sanitizeGraphProp(v)
+	}
+	return out
+}
+
+func isScalarGraphValue(v any) bool {
+	switch v.(type) {
+	case bool, string,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64:
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeGraphProp(v any) any {
+	if v == nil || isScalarGraphValue(v) {
+		return v
+	}
+	switch val := v.(type) {
+	case []string, []int, []int64, []float64, []bool:
+		return val
+	case time.Time:
+		return val.UTC().Format(time.RFC3339Nano)
+	case json.Number:
+		if i, err := val.Int64(); err == nil {
+			return i
+		}
+		if f, err := val.Float64(); err == nil {
+			return f
+		}
+		return val.String()
+	case []any:
+		allScalar := true
+		for _, item := range val {
+			if item == nil || !isScalarGraphValue(item) {
+				allScalar = false
+				break
+			}
+		}
+		if allScalar {
+			return val
+		}
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("%v", v)
+	}
+	return string(b)
 }
 
 // SearchApplier derives the search projection: created/updated -> DocIndex
@@ -146,10 +241,8 @@ func SearchApplier(reg *registry.Registry) Applier {
 		}
 		doc[registry.ColumnID] = env.AggID
 		doc[registry.ColumnTenant] = env.TenantID
-		if env.ScopeID != "" {
-			doc[registry.ColumnScope] = env.ScopeID
-		} else if s := stringProp(props, registry.ColumnScope); s != "" {
-			doc[registry.ColumnScope] = s
+		if scope := resolvedScope(env, props); scope != "" {
+			doc[registry.ColumnScope] = scope
 		}
 		doc[registry.ColumnVersion] = env.Version
 
@@ -171,6 +264,13 @@ func decodePayload(env event.Envelope) (map[string]any, error) {
 		return nil, fmt.Errorf("fabriq: event %s payload is not an object: %w", env.ID, err)
 	}
 	return props, nil
+}
+
+func resolvedScope(env event.Envelope, props map[string]any) string {
+	if env.ScopeID != "" {
+		return env.ScopeID
+	}
+	return stringProp(props, registry.ColumnScope)
 }
 
 func stringProp(props map[string]any, key string) string {

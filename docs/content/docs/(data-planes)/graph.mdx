@@ -1,9 +1,9 @@
 ---
 title: Graph
-description: The read-only openCypher graph port — Query, TraverseAndHydrate (one batched hydration, never N+1), and the conformance suite that gates engine swaps.
+description: The read-only openCypher graph port — Query, TraverseAndHydrate (one batched hydration, never N+1), typed cross-entity walks, pluggable backends, and the conformance suite that gates engine swaps.
 ---
 
-The graph plane is a knowledge-graph projection of aggregate relationships, derived from each entity's foreign keys. You query it with read-only openCypher; you do not write to it directly — projection consumers and rebuilds apply engine-neutral mutations. `query.GraphQuerier` is implemented in `adapters/falkordb` against FalkorDB, which speaks the `GRAPH.QUERY` / `GRAPH.RO_QUERY` RESP commands.
+The graph plane is a knowledge-graph projection of aggregate relationships, derived from each entity's foreign keys and reified-edge entities. You query it with read-only openCypher; you do not write to it directly — projection consumers and rebuilds apply engine-neutral mutations. `query.GraphQuerier` is implemented by `adapters/falkordb` (FalkorDB over RESP), `adapters/pggraph` (self-provisioned Postgres tables), and `adapters/memgraph` (embedded in-memory graph for zero-dependency setups and tests).
 
 ```go
 type GraphQuerier interface {
@@ -13,11 +13,21 @@ type GraphQuerier interface {
 }
 ```
 
-Reach the port through `f.Graph()`. Each tenant has its own graph (`tenant_{id}` in FalkorDB), so traversals are isolated structurally; reads resolve the tenant's live graph through an injected resolver, which lets blue-green rebuilds flip readers atomically.
+Reach the port through `f.Graph()`. Each tenant has its own graph (`tenant_{id}`), so traversals are isolated structurally; reads resolve the tenant's live graph through an injected resolver, which lets blue-green rebuilds flip readers atomically.
+
+## Backends
+
+Select the backing engine via `Config.Graph.Backend` (or `FABRIQ_GRAPH_BACKEND`):
+
+| `Graph.Backend` | Adapter | Notes |
+| --- | --- | --- |
+| `""` / `"falkordb"` | `adapters/falkordb` | Production default when `FalkorDB.Addr` is set; auto-provisions `(id)` and `(scope_id)` indexes per label and pipelines mutations in chunks of 256. |
+| `"postgres"` | `adapters/pggraph` | Zero-extra-service option using self-provisioned `fabriq_graph_nodes` and `fabriq_graph_edges` tables (`Graph.DSN` or primary Postgres). Evaluates openCypher via `internal/cypher`. |
+| `"memory"` | `adapters/memgraph` | Embedded in-memory engine backed by `internal/cypher` — useful for tests and ephemeral sandboxes. |
 
 ## What gets projected
 
-The registry derives the graph shape — no Cypher in your schema. `EntitySpec.GraphNode` is the node label for an entity (empty means it is not projected), and each `EdgeSpec` maps a foreign-key column to a relationship:
+The registry derives the graph shape — no Cypher in your schema. `EntitySpec.GraphNode` is the node label for an entity (empty means it is not projected), `GraphProps` optionally allowlists which columns are projected onto the node (non-scalar JSON/map/time values are automatically normalized to portable scalars or JSON strings; FK columns still emit edges even if omitted from `GraphProps`), and each `EdgeSpec` maps a foreign-key column to a relationship:
 
 ```go
 type EdgeSpec struct {
@@ -27,73 +37,53 @@ type EdgeSpec struct {
 }
 ```
 
-So an `asset` with `GraphNode: "Asset"` and an edge `{Field: "site_id", Rel: "LOCATED_AT", Target: "site"}` projects `(:Asset)-[:LOCATED_AT]->(:Site)` whenever the FK is set, and detaches it when the FK clears. See [Registry](/docs/registry).
+For many-to-many or property-bearing relationships that are entities in their own right, declare `EntitySpec.GraphEdge` (`*registry.GraphEdgeSpec`). Reified edges project via `RelUpsert`/`RelDelete` with version gating, `scope_id`, and `_entity` tagging so updates that change edge type or endpoints prune orphaned relationships safely, and the reconciler detects drift on both `GraphNode` and `GraphEdge` entities.
 
-## Query
+## Query and struct scanning
 
-`Query` runs a read-only openCypher query against the tenant's live graph. The `into` target may be `*[]string` for single-column id traversals, or `*[]map[string]any` for column-keyed rows. Scanning multiple columns into `*[]string` is an error.
+`Query` runs a read-only openCypher query against the tenant's live graph. The `into` target may be:
 
-```cypher
-MATCH (a:Asset)-[:LOCATED_AT]->(s:Site {id: $site})
-RETURN a.id
-ORDER BY a.id
-```
+- `*[]string` for single-column id traversals (scanning multiple columns into `*[]string` is an error),
+- `*[]map[string]any` for column-keyed rows, or
+- `*[]S` / `*[]*S` for struct-slice scanning (matched by `json` tag, `grove` column tag, or case-insensitive field name).
 
 ```go
-var ids []string
+var rows []struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
 err := f.Graph().Query(ctx,
-	`MATCH (a:Asset)-[:LOCATED_AT]->(s:Site {id: $site}) RETURN a.id ORDER BY a.id`,
+	`MATCH (a:Asset)-[:LOCATED_AT]->(s:Site {id: $site}) RETURN a.id AS id, a.name AS name ORDER BY a.id`,
 	map[string]any{"site": siteID},
-	&ids)
+	&rows)
 ```
 
-For multi-column rows, scan into `*[]map[string]any` keyed by the `RETURN` column names:
+When `ctx` carries a secondary scope (`tenant.WithScope`), adapters bind `$scope` automatically so queries can restrict results with `WHERE (n.scope_id IS NULL OR n.scope_id = $scope)`.
+
+## Typed traversals and TraverseAndHydrate
+
+`TraverseAndHydrate` is the composed graph→relational read: the Cypher traversal must `RETURN` a single column of aggregate ids, and Fabriq then hydrates the full rows from Postgres in exactly ONE batched relational query (`GetMany`, never N+1).
+
+For declared edges between two typed `query.Repo` values, use `query.WalkOut` and `query.WalkIn` (cross-entity, scope-aware, and cache-aware):
 
 ```go
-var rows []map[string]any
-err := f.Graph().Query(ctx,
-	`MATCH (a:Asset)-[:CHILD_OF]->(p:Asset) RETURN a.id AS child, p.id AS parent`,
-	nil, &rows)
-// rows[i]["child"], rows[i]["parent"]
+site, err := query.WalkOut(ctx, assets, sites, assetID, "LOCATED_AT")
+siteAssets, err := query.WalkIn(ctx, sites, assets, siteID, "LOCATED_AT")
 ```
 
-## TraverseAndHydrate
-
-`TraverseAndHydrate` is the composed graph→relational read: the Cypher traversal must `RETURN` a single column of aggregate ids, and Fabriq then hydrates the full rows from Postgres in exactly ONE batched relational query (the same `GetMany` primitive). Never N+1. The target entity is inferred from `into`'s element type via the registry, so you pass a typed slice and never name the entity.
-
-```cypher
-MATCH (a:Asset)-[:CHILD_OF*1..3]->(root:Asset {id: $root})
-RETURN a.id
-```
-
-```go
-var descendants []domain.Asset
-err := f.Graph().TraverseAndHydrate(ctx,
-	`MATCH (a:Asset)-[:CHILD_OF*1..3]->(root:Asset {id: $root}) RETURN a.id`,
-	map[string]any{"root": rootID},
-	&descendants)
-// Step 1: graph returns ids. Step 2: one Postgres GetMany hydrates the rows.
-```
-
-`into` must be a pointer to a slice of registered models (pointer or value elements); an empty traversal result is a no-op, not an error.
+For self-edges, `Repo[T].Out`, `Repo[T].In`, and `Repo[T].Reachable` provide typed single- and multi-hop walks.
 
 ## ApplyMutations (projection write path)
 
-`ApplyMutations` applies engine-neutral `projection.Mutation` values (`NodeUpsert`, `EdgeUpsert`, `NodeDelete`, `EdgeDelete`) to a named target graph. This is for projection consumers and rebuilds only — application code reads, it never writes the graph. A target of `""` resolves to the tenant's live graph (from the event's tenant on ctx); a non-empty target names a blue-green rebuild graph. Version gating in the dialect makes replays idempotent: a mutation whose version is `<=` the stored node version is a no-op.
+`ApplyMutations` applies engine-neutral `projection.Mutation` values (`NodeUpsert`, `EdgeUpsert`, `RelUpsert`, `NodeDelete`, `EdgeDelete`, `RelDelete`) to a named target graph. `NodeUpsert` supports `ExtraLabels`, `RemoveLabels`, and `ReplaceExtraLabels` for dynamic label transitions. `NodeDelete`, `EdgeDelete`, `RelUpsert`, and `RelDelete` are version-gated so out-of-order replays never regress state or delete recreated aggregates. Blue-green rebuilds (`projection.Rebuilder`) batch snapshot mutations (default 256) and FalkorDB pipelines each batch over RESP.
 
-## openCypher common subset and the conformance gate
+## Read-only Cypher guard and conformance gate
 
-Shipped Cypher must stay inside the **openCypher common subset** — the portable intersection that FalkorDB, Memgraph, Neo4j, and Kùzu all honor. The gate is `adapters/graphtest`, an exported conformance suite every `GraphQuerier` must pass before Fabriq will project into it. Its canonical cases cover property match, single-hop traversal with ordering, variable-length paths (`*1..3`), `WHERE` comparisons, detach-delete, and stale-version no-ops; engines must pass every case verbatim, with no dialect-specific rewrites. That suite is the engine-swap contract — pass it and you can swap the backing engine without touching appliers or call sites.
+`query.ValidateReadOnlyCypher` strips string literals, backtick identifiers, and `//`/`/* */` comments before rejecting multi-statement semicolons (`;`) and mutating/procedural clauses (`CREATE`, `MERGE`, `DELETE`, `DETACH`, `SET`, `REMOVE`, `DROP`, `CALL`, `FOREACH`, `LOAD`). Both `core/agent`'s `graph_traverse` tool and `forgeext/adminapi`'s `/graph/query` playground share this guard.
 
-```go
-func TestFalkorConformance(t *testing.T) {
-	graphtest.Run(t, func(t *testing.T) graphtest.Harness {
-		// boot a container, return the adapter + a fresh target graph
-	})
-}
-```
+Shipped Cypher must stay inside the **openCypher common subset** gated by `adapters/graphtest`. Its canonical cases cover property match, forward/reverse single-hop and variable-length paths (`*1..3`), `WHERE` comparisons, version-gated deletes, `RemoveLabels`/`ReplaceExtraLabels`, reified-edge updates with orphan cleanup and stale-replay rejection, `$scope` filtering, non-scalar map properties, and multi-column struct-slice scanning. Both `adapters/memgraph` and `adapters/pggraph` run this suite in `make test`, while `adapters/falkordb` and `adapters/pggraph` also run it against real containers behind `//go:build integration`.
 
 <Cards>
   <Card title="Relational" href="/docs/relational">GetMany — the one-query hydration primitive TraverseAndHydrate builds on.</Card>
-  <Card title="Registry" href="/docs/registry">GraphNode labels and EdgeSpec — how FK columns become relationships.</Card>
+  <Card title="Registry" href="/docs/registry">GraphNode, GraphProps, EdgeSpec, and GraphEdgeSpec.</Card>
 </Cards>

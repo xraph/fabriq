@@ -84,28 +84,9 @@ func (r *Registry) validateAndBind(spec *EntitySpec) (*Binding, error) {
 		return nil, aerr
 	}
 
-	if spec.GraphNode == "" && len(spec.Edges) > 0 {
-		return nil, fmt.Errorf("fabriq: entity %q: edges declared but GraphNode is empty", spec.Name)
-	}
-	for _, e := range spec.Edges {
-		if e.Field == "" || e.Rel == "" || e.Target == "" {
-			return nil, fmt.Errorf("fabriq: entity %q: edge %+v: field, rel and target are all required", spec.Name, e)
-		}
-		if !binding.HasColumn(e.Field) {
-			return nil, fmt.Errorf("fabriq: entity %q: edge field %q is not a column of %s", spec.Name, e.Field, binding.Table)
-		}
-	}
-	for _, f := range spec.Search.Fields {
-		if !binding.HasColumn(f) {
-			return nil, fmt.Errorf("fabriq: entity %q: search field %q is not a column of %s", spec.Name, f, binding.Table)
-		}
-	}
-	if spec.Search.Index == "" && len(spec.Search.Fields) > 0 {
-		return nil, fmt.Errorf("fabriq: entity %q: search fields declared but index name is empty", spec.Name)
-	}
 	if spec.GraphEdge != nil {
-		if spec.GraphNode != "" || len(spec.Edges) > 0 {
-			return nil, fmt.Errorf("fabriq: entity %q: GraphEdge is exclusive with GraphNode/Edges", spec.Name)
+		if spec.GraphNode != "" || len(spec.Edges) > 0 || len(spec.GraphProps) > 0 {
+			return nil, fmt.Errorf("fabriq: entity %q: GraphEdge is exclusive with GraphNode/Edges/GraphProps", spec.Name)
 		}
 		ge := spec.GraphEdge
 		if ge.SourceLabel == "" || ge.TargetLabel == "" {
@@ -127,6 +108,33 @@ func (r *Registry) validateAndBind(spec *EntitySpec) (*Binding, error) {
 				return nil, fmt.Errorf("fabriq: entity %q: GraphEdge prop %q is not a column of %s", spec.Name, f, binding.Table)
 			}
 		}
+	}
+	if spec.GraphNode == "" && len(spec.Edges) > 0 {
+		return nil, fmt.Errorf("fabriq: entity %q: edges declared but GraphNode is empty", spec.Name)
+	}
+	if spec.GraphNode == "" && len(spec.GraphProps) > 0 {
+		return nil, fmt.Errorf("fabriq: entity %q: GraphProps declared but GraphNode is empty", spec.Name)
+	}
+	for _, f := range spec.GraphProps {
+		if !binding.HasColumn(f) {
+			return nil, fmt.Errorf("fabriq: entity %q: GraphProp %q is not a column of %s", spec.Name, f, binding.Table)
+		}
+	}
+	for _, e := range spec.Edges {
+		if e.Field == "" || e.Rel == "" || e.Target == "" {
+			return nil, fmt.Errorf("fabriq: entity %q: edge %+v: field, rel and target are all required", spec.Name, e)
+		}
+		if !binding.HasColumn(e.Field) {
+			return nil, fmt.Errorf("fabriq: entity %q: edge field %q is not a column of %s", spec.Name, e.Field, binding.Table)
+		}
+	}
+	for _, f := range spec.Search.Fields {
+		if !binding.HasColumn(f) {
+			return nil, fmt.Errorf("fabriq: entity %q: search field %q is not a column of %s", spec.Name, f, binding.Table)
+		}
+	}
+	if spec.Search.Index == "" && len(spec.Search.Fields) > 0 {
+		return nil, fmt.Errorf("fabriq: entity %q: search fields declared but index name is empty", spec.Name)
 	}
 	for _, s := range spec.Subscribe {
 		if s.Name == "" {

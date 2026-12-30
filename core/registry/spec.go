@@ -152,15 +152,16 @@ type GraphEdgeSpec struct {
 // pointer such as (*domain.Asset)(nil); its table and columns are bound at
 // registration.
 type EntitySpec struct {
-	Name      string
-	Kind      Kind
-	Model     any
-	GraphNode string         // graph label; empty = not projected to the graph
-	GraphEdge *GraphEdgeSpec // when set, the entity projects as a relationship
-	Edges     []EdgeSpec
-	Search    SearchSpec
-	Subscribe []Scope
-	CRDT      *CRDTSpec
+	Name       string
+	Kind       Kind
+	Model      any
+	GraphNode  string         // graph label; empty = not projected to the graph
+	GraphProps []string       // optional allowlist of columns projected onto the graph node; empty = all columns
+	GraphEdge  *GraphEdgeSpec // when set, the entity projects as a relationship
+	Edges      []EdgeSpec
+	Search     SearchSpec
+	Subscribe  []Scope
+	CRDT       *CRDTSpec
 
 	// Schema declares a runtime-defined ("dynamic") entity instead of Model.
 	// Exactly one of Model or Schema must be set.

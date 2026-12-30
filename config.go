@@ -47,6 +47,7 @@ type Config struct {
 	// cross-tenant operator sink). Disabled when Enabled is false.
 	Insights      InsightsConfig      `yaml:"insights" json:"insights"`
 	Redis         RedisConfig         `yaml:"redis" json:"redis"`
+	Graph         GraphConfig         `yaml:"graph" json:"graph"`
 	FalkorDB      FalkorDBConfig      `yaml:"falkordb" json:"falkordb"`
 	Elasticsearch ElasticsearchConfig `yaml:"elasticsearch" json:"elasticsearch"`
 	OpenSearch    OpenSearchConfig    `yaml:"opensearch" json:"opensearch"`
@@ -259,6 +260,16 @@ type RedisConfig struct {
 	CACert   string `yaml:"caCert" json:"caCert"`
 }
 
+// GraphConfig selects the backing engine for the graph projection port.
+// Backend may be ""/"falkordb" (default when FalkorDB.Addr is set), "postgres"
+// (lightweight self-provisioned tables via adapters/pggraph, using DSN or the
+// primary Postgres database when DSN is empty), or "memory" (embedded
+// in-memory graph via adapters/memgraph).
+type GraphConfig struct {
+	Backend string `yaml:"backend" json:"backend"`
+	DSN     string `yaml:"dsn" json:"dsn"`
+}
+
 // FalkorDBConfig locates the graph projection engine. Set TLSMode to
 // verify-full to verify the server certificate and endpoint name. CACert
 // optionally supplies PEM trust roots. Empty mode and disable use plaintext.
@@ -465,8 +476,23 @@ func (c Config) Validate() error {
 			}
 		}
 	}
-	if c.Projections.Graph && c.FalkorDB.Addr == "" && !c.Postgres.NativeFallback {
-		return fmt.Errorf("fabriq: config: projections.graph enabled but falkordb.addr is empty")
+	switch c.Graph.Backend {
+	case "", "falkordb", "postgres", "memory":
+	default:
+		return fmt.Errorf("fabriq: config: graph.backend must be \"falkordb\", \"postgres\", or \"memory\" (got %q)", c.Graph.Backend)
+	}
+	if c.Graph.Backend == "postgres" && c.Graph.DSN == "" && c.Postgres.DSN == "" && c.primaryGrove == nil {
+		return fmt.Errorf("fabriq: config: graph.backend \"postgres\" requires graph.dsn (or postgres.dsn in single-shard mode)")
+	}
+	if c.Projections.Graph {
+		switch c.Graph.Backend {
+		case "", "falkordb":
+			if c.FalkorDB.Addr == "" && !(c.Graph.Backend == "" && c.Postgres.NativeFallback) {
+				return fmt.Errorf("fabriq: config: projections.graph enabled but falkordb.addr is empty")
+			}
+		case "postgres", "memory":
+			// Valid without FalkorDB.
+		}
 	}
 	if c.Projections.Search && len(c.Elasticsearch.Addrs) == 0 && len(c.OpenSearch.Addrs) == 0 && !c.Postgres.NativeFallback {
 		return fmt.Errorf("fabriq: config: projections.search enabled but elasticsearch.addrs and opensearch.addrs are empty")

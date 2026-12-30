@@ -39,12 +39,20 @@ type Config struct {
 // TargetResolver maps a tenant onto its live graph name.
 type TargetResolver func(ctx context.Context, tenantID string) (string, error)
 
+// pipelineChunkSize caps how many GRAPH.QUERY statements are sent per Redis
+// pipeline round-trip.
+const pipelineChunkSize = 256
+
 // Adapter implements query.GraphQuerier against FalkorDB.
 type Adapter struct {
 	client     *redis.Client
 	reg        *registry.Registry
 	rel        query.RelationalQuerier // hydration source for TraverseAndHydrate
 	liveTarget TargetResolver
+
+	indexMu  sync.Mutex
+	indexed  map[string]struct{} // "target\x00label"
+	indexGen map[string]uint64   // per-target generation bumped on DropTarget
 
 	readinessMu     sync.RWMutex
 	readinessCtx    context.Context
@@ -89,6 +97,8 @@ func Open(ctx context.Context, cfg Config, reg *registry.Registry, rel query.Rel
 		client:          client,
 		reg:             reg,
 		rel:             rel,
+		indexed:         map[string]struct{}{},
+		indexGen:        map[string]uint64{},
 		readinessCtx:    readinessCtx,
 		cancelReadiness: cancelReadiness,
 		liveTarget: func(_ context.Context, tenantID string) (string, error) {
@@ -139,7 +149,7 @@ func (a *Adapter) Query(ctx context.Context, cypher string, params map[string]an
 	if err != nil {
 		return err
 	}
-	return scanRows(cols, rows, into)
+	return query.ScanGraphRows(cols, rows, into)
 }
 
 // scopeParams returns a copy of params with "scope" injected when the context
@@ -171,8 +181,12 @@ func (a *Adapter) TraverseAndHydrate(ctx context.Context, cypher string, params 
 // ApplyMutations implements the projection write path: engine-neutral
 // mutations onto an explicit target graph ("" = the tenant's live graph,
 // resolved from the event's tenant on ctx). Version gating in the dialect
-// makes replays idempotent.
+// makes replays idempotent. Mutations are pipelined in chunks for throughput,
+// and missing (target, label) indexes are created lazily once per target.
 func (a *Adapter) ApplyMutations(ctx context.Context, target string, muts []projection.Mutation) error {
+	if len(muts) == 0 {
+		return nil
+	}
 	if target == "" {
 		tid, err := tenant.Require(ctx)
 		if err != nil {
@@ -183,24 +197,359 @@ func (a *Adapter) ApplyMutations(ctx context.Context, target string, muts []proj
 			return err
 		}
 		target = live
+	} else if err := validateTargetTenant(ctx, target); err != nil {
+		return err
 	}
+	if err := a.ensureIndexes(ctx, target, muts); err != nil {
+		return err
+	}
+
+	type compiledStmt struct {
+		fullQuery string
+		mutType   string
+	}
+	queue := make([]compiledStmt, 0, min(len(muts), pipelineChunkSize))
+	flush := func() error {
+		if len(queue) == 0 {
+			return nil
+		}
+		if len(queue) == 1 {
+			if _, err := a.client.Do(ctx, "GRAPH.QUERY", target, queue[0].fullQuery).Result(); err != nil {
+				return fmt.Errorf("fabriq: apply %s to %s: %w", queue[0].mutType, target, translateGraph("GRAPH.QUERY "+target, err))
+			}
+			queue = queue[:0]
+			return nil
+		}
+		pipe := a.client.Pipeline()
+		cmds := make([]*redis.Cmd, len(queue))
+		for i, stmt := range queue {
+			cmds[i] = pipe.Do(ctx, "GRAPH.QUERY", target, stmt.fullQuery)
+		}
+		_, _ = pipe.Exec(ctx)
+		for i, cmd := range cmds {
+			if err := cmd.Err(); err != nil {
+				queue = queue[:0]
+				return fmt.Errorf("fabriq: apply %s to %s: %w", queue[i].mutType, target, translateGraph("GRAPH.QUERY "+target, err))
+			}
+		}
+		queue = queue[:0]
+		return nil
+	}
+
 	for _, m := range muts {
+		if nu, ok := m.(projection.NodeUpsert); ok && nu.ReplaceExtraLabels {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := a.applyReplaceExtraLabels(ctx, target, nu); err != nil {
+				return fmt.Errorf("fabriq: replace labels for %s/%s: %w", nu.Label, nu.ID, err)
+			}
+			continue
+		}
 		cy, params, err := cypherFor(m)
 		if err != nil {
 			return err
 		}
-		if _, _, err := a.run(ctx, "GRAPH.QUERY", target, cy, params); err != nil {
-			return fmt.Errorf("fabriq: apply %T to %s: %w", m, target, err)
+		prefix, err := cypherParams(params)
+		if err != nil {
+			return err
+		}
+		queue = append(queue, compiledStmt{fullQuery: prefix + cy, mutType: fmt.Sprintf("%T", m)})
+		if len(queue) >= pipelineChunkSize {
+			if err := flush(); err != nil {
+				return err
+			}
 		}
 	}
-	return nil
+	return flush()
+}
+
+const maxLabelCASRetries = 5
+
+func (a *Adapter) applyReplaceExtraLabels(ctx context.Context, target string, nu projection.NodeUpsert) error {
+	if !validIdent(nu.Label) {
+		return fmt.Errorf("fabriq: invalid graph label %q", nu.Label)
+	}
+	keep := make(map[string]struct{}, 1+len(nu.ExtraLabels))
+	keep[nu.Label] = struct{}{}
+	for _, l := range nu.ExtraLabels {
+		keep[l] = struct{}{}
+	}
+	readCy := fmt.Sprintf("MATCH (n:%s {id: $id}) RETURN labels(n) AS labels, coalesce(n.version, 0) AS ver", nu.Label)
+	tombCy := fmt.Sprintf("OPTIONAL MATCH (t:%s {id: $tomb_id}) RETURN coalesce(t.version, 0) AS tomb_v", tombstoneLabel)
+	tombID := nodeTombstoneID(nu.Label, nu.ID)
+
+	for attempt := 0; attempt < maxLabelCASRetries; attempt++ {
+		_, rows, err := a.run(ctx, "GRAPH.RO_QUERY", target, readCy, map[string]any{"id": nu.ID})
+		if err != nil {
+			return err
+		}
+		var (
+			observedExists bool
+			hasObservedVer bool
+			observedVer    int64
+			observedLabels []string
+			stale          []string
+		)
+		if len(rows) > 0 && len(rows[0]) > 0 {
+			observedExists = true
+			for _, l := range decodeLabelList(rows[0][0]) {
+				if !validIdent(l) {
+					return fmt.Errorf("fabriq: node %s/%s has unsupported label %q", nu.Label, nu.ID, l)
+				}
+				observedLabels = append(observedLabels, l)
+				if _, ok := keep[l]; !ok {
+					stale = append(stale, l)
+				}
+			}
+			if len(rows[0]) >= 2 {
+				if ver, ok := parseInt64Cell(rows[0][1]); ok {
+					hasObservedVer = true
+					observedVer = ver
+				}
+			}
+		}
+		if observedExists && hasObservedVer && observedVer > nu.Version {
+			return nil
+		}
+
+		cand := nu
+		if len(stale) > 0 {
+			cand.RemoveLabels = append(append([]string(nil), nu.RemoveLabels...), stale...)
+		}
+
+		// Legacy single-column mock fallback preserves compatibility when the
+		// server response omits the version column.
+		if observedExists && !hasObservedVer {
+			cy, params, cerr := cypherFor(cand)
+			if cerr != nil {
+				return cerr
+			}
+			_, _, rerr := a.run(ctx, "GRAPH.QUERY", target, cy, params)
+			return rerr
+		}
+
+		cy, params, cerr := cypherForReplaceLabelsCAS(cand, observedExists, observedVer, observedLabels)
+		if cerr != nil {
+			return cerr
+		}
+		wcols, wrows, werr := a.run(ctx, "GRAPH.QUERY", target, cy, params)
+		if werr != nil {
+			return werr
+		}
+		if len(wcols) == 0 || len(wrows) > 0 {
+			return nil
+		}
+		// 0 rows returned: distinguish a tombstone-blocked no-op from a
+		// concurrent label/version change that deserves a retry.
+		_, trows, terr := a.run(ctx, "GRAPH.RO_QUERY", target, tombCy, map[string]any{"tomb_id": tombID})
+		if terr != nil {
+			return terr
+		}
+		if len(trows) > 0 && len(trows[0]) > 0 {
+			if tombV, ok := parseInt64Cell(trows[0][0]); ok && tombV >= nu.Version {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("fabriq: label replacement CAS conflict for %s/%s after %d attempts", nu.Label, nu.ID, maxLabelCASRetries)
+}
+
+func parseInt64Cell(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case float64:
+		return int64(n), true
+	case string:
+		var parsed int64
+		if _, err := fmt.Sscanf(strings.TrimSpace(n), "%d", &parsed); err == nil {
+			return parsed, true
+		}
+	}
+	return 0, false
+}
+
+func decodeLabelList(v any) []string {
+	switch raw := v.(type) {
+	case []string:
+		return raw
+	case []any:
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case string:
+		s := strings.TrimSpace(raw)
+		s = strings.TrimPrefix(s, "[")
+		s = strings.TrimSuffix(s, "]")
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil
+		}
+		return strings.Fields(s)
+	default:
+		return nil
+	}
+}
+
+func (a *Adapter) ensureIndexes(ctx context.Context, target string, muts []projection.Mutation) error {
+	labelSet := map[string]struct{}{
+		tombstoneLabel: {},
+	}
+	if a.reg != nil {
+		for _, ent := range a.reg.All() {
+			if ent.Spec.GraphNode != "" && validIdent(ent.Spec.GraphNode) {
+				labelSet[ent.Spec.GraphNode] = struct{}{}
+			}
+			if ent.Spec.GraphEdge != nil {
+				if validIdent(ent.Spec.GraphEdge.SourceLabel) {
+					labelSet[ent.Spec.GraphEdge.SourceLabel] = struct{}{}
+				}
+				if validIdent(ent.Spec.GraphEdge.TargetLabel) {
+					labelSet[ent.Spec.GraphEdge.TargetLabel] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, m := range muts {
+		switch mut := m.(type) {
+		case projection.NodeUpsert:
+			if validIdent(mut.Label) {
+				labelSet[mut.Label] = struct{}{}
+			}
+		case projection.EdgeUpsert:
+			if validIdent(mut.FromLabel) {
+				labelSet[mut.FromLabel] = struct{}{}
+			}
+			if validIdent(mut.ToLabel) {
+				labelSet[mut.ToLabel] = struct{}{}
+			}
+		case projection.RelUpsert:
+			if validIdent(mut.FromLabel) {
+				labelSet[mut.FromLabel] = struct{}{}
+			}
+			if validIdent(mut.ToLabel) {
+				labelSet[mut.ToLabel] = struct{}{}
+			}
+		}
+	}
+	if len(labelSet) == 0 {
+		return nil
+	}
+
+	a.indexMu.Lock()
+	gen := a.indexGen[target]
+	var missing []string
+	for l := range labelSet {
+		key := target + "\x00" + l
+		if _, ok := a.indexed[key]; !ok {
+			missing = append(missing, l)
+		}
+	}
+	a.indexMu.Unlock()
+	if len(missing) == 0 {
+		return nil
+	}
+
+	pipe := a.client.Pipeline()
+	type idxCmd struct {
+		label string
+		cmd   *redis.Cmd
+	}
+	cmds := make([]idxCmd, 0, len(missing)*2)
+	for _, l := range missing {
+		props := []string{"id", "scope_id"}
+		if l == tombstoneLabel {
+			props = []string{"id"}
+		}
+		for _, prop := range props {
+			q := fmt.Sprintf("CREATE INDEX FOR (n:%s) ON (n.%s)", l, prop)
+			cmds = append(cmds, idxCmd{label: l, cmd: pipe.Do(ctx, "GRAPH.QUERY", target, q)})
+		}
+	}
+	_, _ = pipe.Exec(ctx)
+	failed := map[string]struct{}{}
+	var firstErr error
+	for _, ic := range cmds {
+		if err := ic.cmd.Err(); err != nil && !isAlreadyIndexedErr(err) {
+			failed[ic.label] = struct{}{}
+			if firstErr == nil {
+				firstErr = translateGraph("CREATE INDEX "+target, err)
+			}
+		}
+	}
+
+	a.indexMu.Lock()
+	if a.indexGen[target] == gen {
+		for _, l := range missing {
+			if _, bad := failed[l]; !bad {
+				a.indexed[target+"\x00"+l] = struct{}{}
+			}
+		}
+	}
+	a.indexMu.Unlock()
+	return firstErr
+}
+
+func validateTargetTenant(ctx context.Context, target string) error {
+	if !strings.HasPrefix(target, "tenant_") {
+		return nil
+	}
+	tid, err := tenant.Require(ctx)
+	if err != nil {
+		return err
+	}
+	base := registry.GraphName(tid)
+	if target == base {
+		return nil
+	}
+	prefix := base + "_v"
+	if strings.HasPrefix(target, prefix) && isAllDigits(target[len(prefix):]) {
+		return nil
+	}
+	return fmt.Errorf("fabriq: target graph %q does not belong to tenant %q", target, tid)
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlreadyIndexedErr(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "already indexed") || strings.Contains(msg, "already exists")
 }
 
 // DropTarget removes a graph (rebuild old-target cleanup). Dropping a
 // graph that never received a write is a no-op.
 func (a *Adapter) DropTarget(ctx context.Context, target string) error {
+	if err := validateTargetTenant(ctx, target); err != nil {
+		return err
+	}
 	err := a.client.Do(ctx, "GRAPH.DELETE", target).Err()
 	if err == nil || strings.Contains(err.Error(), "empty key") {
+		a.indexMu.Lock()
+		a.indexGen[target]++
+		prefix := target + "\x00"
+		for k := range a.indexed {
+			if strings.HasPrefix(k, prefix) {
+				delete(a.indexed, k)
+			}
+		}
+		a.indexMu.Unlock()
 		return nil
 	}
 	return translateGraph("GRAPH.DELETE "+target, err)
@@ -246,43 +595,4 @@ func (a *Adapter) run(ctx context.Context, cmd, graph, cypher string, params map
 		rows = append(rows, cells)
 	}
 	return cols, rows, nil
-}
-
-// scanRows maps decoded rows into the supported targets.
-func scanRows(cols []string, rows [][]any, into any) error {
-	switch dest := into.(type) {
-	case *[]string:
-		if len(rows) > 0 && len(cols) != 1 {
-			return fmt.Errorf("fabriq: scanning %d columns into *[]string; single-column traversals only", len(cols))
-		}
-		for _, row := range rows {
-			if len(row) == 0 || row[0] == nil {
-				continue
-			}
-			*dest = append(*dest, cellString(row[0]))
-		}
-		return nil
-	case *[]map[string]any:
-		for _, row := range rows {
-			m := make(map[string]any, len(cols))
-			for i, col := range cols {
-				if i < len(row) {
-					m[col] = row[i]
-				}
-			}
-			*dest = append(*dest, m)
-		}
-		return nil
-	default:
-		return fmt.Errorf("fabriq: graph queries scan into *[]string or *[]map[string]any, got %T", into)
-	}
-}
-
-func cellString(v any) string {
-	switch val := v.(type) {
-	case string:
-		return val
-	default:
-		return fmt.Sprintf("%v", val)
-	}
 }

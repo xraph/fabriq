@@ -19,9 +19,9 @@ var (
 	// Node pattern: ([alias][:Label] [{k: $p, ...}])
 	nodePattern = regexp.MustCompile(`^\(\s*([A-Za-z_][A-Za-z0-9_]*)?\s*(?::([A-Za-z_][A-Za-z0-9_]*))?\s*(?:\{([^}]*)\})?\s*\)$`)
 
-	// Edge pattern with optional direction, optional rel type, and optional variable length:
+	// Edge pattern with optional direction, optional edge alias, optional rel type, and optional variable length:
 	//   -[:REL*1..3]->   or   <-[:REL]-   or   -[:REL]-   or   -[r]-   or   -[*1..2]-
-	edgePattern = regexp.MustCompile(`(?s)^(.+?)\s*(<-|-)\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*(?::([A-Za-z_][A-Za-z0-9_]*))?(\*(\d+)?(?:\.\.(\d+)?)?)?\s*\]\s*(->|-)\s*(.+)$`)
+	edgePattern = regexp.MustCompile(`(?s)^(.+?)\s*(<-|-)\s*\[\s*([A-Za-z_][A-Za-z0-9_]*)?\s*(?::([A-Za-z_][A-Za-z0-9_]*))?(\*(\d+)?(?:\.\.(\d+)?)?)?\s*\]\s*(->|-)\s*(.+)$`)
 
 	whereAtomPattern = regexp.MustCompile(`(?i)^\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*(IS\s+NOT\s+NULL|IS\s+NULL|<>|!=|>=|<=|=|>|<)\s*(.*)?\s*$`)
 )
@@ -86,11 +86,14 @@ func translateCypher(tenantID, graph, cypher string, params map[string]any) (sql
 		if lerr != nil {
 			return "", nil, lerr
 		}
-		right, rerr := parseNode(strings.TrimSpace(em[8]), "n2", params)
+		right, rerr := parseNode(strings.TrimSpace(em[9]), "n2", params)
 		if rerr != nil {
 			return "", nil, rerr
 		}
-		leftArrow, relType, varLenTok, minRaw, maxRaw, rightArrow := em[2], em[3], em[4], em[5], em[6], em[7]
+		leftArrow, edgeAlias, relType, varLenTok, minRaw, maxRaw, rightArrow := em[2], em[3], em[4], em[5], em[6], em[7], em[8]
+		if edgeAlias != "" && !validIdent(edgeAlias) {
+			return "", nil, fmt.Errorf("fabriq: invalid edge alias %q", edgeAlias)
+		}
 		if relType != "" && !validIdent(relType) {
 			return "", nil, fmt.Errorf("fabriq: invalid relationship type %q", relType)
 		}
@@ -104,6 +107,9 @@ func translateCypher(tenantID, graph, cypher string, params map[string]any) (sql
 
 		aliasTable[left.alias] = left.alias
 		aliasTable[right.alias] = right.alias
+		if !varLen && edgeAlias != "" {
+			aliasTable[edgeAlias] = "e"
+		}
 
 		relFilter := ""
 		if relType != "" {
@@ -244,10 +250,16 @@ func appendNodeConds(b *sqlBuilder, conds *[]string, n nodeSpec, tidP, graphP st
 func propExpr(b *sqlBuilder, alias, prop string) string {
 	switch prop {
 	case "id":
+		if alias == "e" {
+			return "e.edge_id"
+		}
 		return alias + ".node_id"
 	case "version":
 		return alias + ".version"
 	case "scope_id":
+		if alias == "e" {
+			return fmt.Sprintf("e.props->>%s", b.bind(prop))
+		}
 		return alias + ".scope_id"
 	default:
 		return fmt.Sprintf("%s.props->>%s", alias, b.bind(prop))
@@ -407,13 +419,14 @@ func parseWhere(b *sqlBuilder, raw string, aliasTable map[string]string, params 
 		return "", fmt.Errorf("fabriq: pggraph unsupported WHERE predicate %q", s)
 	}
 	alias, prop, opRaw, rhs := am[1], am[2], strings.ToUpper(strings.Join(strings.Fields(am[3]), " ")), strings.TrimSpace(am[4])
-	if _, ok := aliasTable[alias]; !ok {
+	targetAlias, ok := aliasTable[alias]
+	if !ok {
 		return "", fmt.Errorf("fabriq: WHERE references unknown alias %q", alias)
 	}
 	if !validIdent(prop) {
 		return "", fmt.Errorf("fabriq: invalid WHERE property %q", prop)
 	}
-	expr := propExpr(b, alias, prop)
+	expr := propExpr(b, targetAlias, prop)
 	switch opRaw {
 	case "IS NULL":
 		return expr + " IS NULL", nil

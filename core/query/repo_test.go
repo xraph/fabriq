@@ -167,7 +167,7 @@ func TestWalkCypher_ScopedCypherShape(t *testing.T) {
 				_, err := repo.Out(ctx, "id1", "CHILD_OF")
 				return err
 			},
-			wantCy: "MATCH (n:Item {id: $id})-[:CHILD_OF]->(m:Item) WHERE (m.scope_id IS NULL OR m.scope_id = $scope) RETURN m.id ORDER BY m.id",
+			wantCy: "MATCH (n:Item {id: $id})-[:CHILD_OF]->(m:Item) WHERE (n.scope_id IS NULL OR n.scope_id = $scope) AND (m.scope_id IS NULL OR m.scope_id = $scope) RETURN m.id ORDER BY m.id",
 		},
 		{
 			name: "In",
@@ -175,7 +175,7 @@ func TestWalkCypher_ScopedCypherShape(t *testing.T) {
 				_, err := repo.In(ctx, "id1", "CHILD_OF")
 				return err
 			},
-			wantCy: "MATCH (n:Item {id: $id})<-[:CHILD_OF]-(m:Item) WHERE (m.scope_id IS NULL OR m.scope_id = $scope) RETURN m.id ORDER BY m.id",
+			wantCy: "MATCH (n:Item {id: $id})<-[:CHILD_OF]-(m:Item) WHERE (n.scope_id IS NULL OR n.scope_id = $scope) AND (m.scope_id IS NULL OR m.scope_id = $scope) RETURN m.id ORDER BY m.id",
 		},
 		{
 			name: "Reachable",
@@ -183,7 +183,7 @@ func TestWalkCypher_ScopedCypherShape(t *testing.T) {
 				_, err := repo.Reachable(ctx, "id1", "CHILD_OF", 1, 5)
 				return err
 			},
-			wantCy: "MATCH (n:Item {id: $id})-[:CHILD_OF*1..5]->(m:Item) WHERE (m.scope_id IS NULL OR m.scope_id = $scope) RETURN m.id ORDER BY m.id",
+			wantCy: "MATCH p = (n:Item {id: $id})-[:CHILD_OF*1..5]->(m:Item) WHERE ALL(x IN nodes(p) WHERE x.scope_id IS NULL OR x.scope_id = $scope) RETURN m.id ORDER BY m.id",
 		},
 	}
 

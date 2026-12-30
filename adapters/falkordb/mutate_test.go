@@ -25,7 +25,7 @@ func TestCypherFor_NodeUpsert(t *testing.T) {
 	for _, want := range []string{
 		"MERGE (n:Asset {id: $id})",
 		"WHERE coalesce(n.version, 0) <= $version", // idempotency gate
-		"SET n.name = $p_name, n.site_id = $p_site_id, n.version = $p_version",
+		"SET n.version = $version, n.name = $p_name, n.site_id = $p_site_id",
 	} {
 		if !strings.Contains(cy, want) {
 			t.Fatalf("cypher missing %q:\n%s", want, cy)
@@ -57,7 +57,7 @@ func TestCypherFor_EdgeUpsert_GatedAndReplacing(t *testing.T) {
 		"MERGE (from)-[r:LOCATED_AT]->(to)",
 		"SET r.version = $version",
 		"OPTIONAL MATCH (from)-[stale:LOCATED_AT]->(old)",
-		"WHERE old.id <> $to_id",
+		"WHERE (old.id <> $to_id OR NOT ($to_label IN labels(old))) AND stale.id IS NULL AND coalesce(stale.version, 0) <= $version",
 		"DELETE stale",
 	} {
 		if !strings.Contains(cy, want) {
@@ -91,7 +91,7 @@ func TestCypherFor_EdgeDelete_Gated(t *testing.T) {
 	}
 	for _, want := range []string{
 		"MATCH (from:Asset {id: $from_id})-[r:CHILD_OF]->()",
-		"WHERE coalesce(from.version, 0) <= $version",
+		"WHERE r.id IS NULL AND coalesce(from.version, 0) <= $version",
 		"DELETE r",
 	} {
 		if !strings.Contains(cy, want) {
@@ -231,8 +231,8 @@ func TestCypherFor_RelUpsert(t *testing.T) {
 	if params["rel_id"] != "e1" {
 		t.Fatalf("rel_id param = %v", params["rel_id"])
 	}
-	if !strings.Contains(cy, "WHERE coalesce(r.version, 0) <= $version") {
-		t.Fatalf("RelUpsert must version-gate the relationship:\n%s", cy)
+	if !strings.Contains(cy, "WHERE max_v <= $version") {
+		t.Fatalf("RelUpsert must version-gate across existing rel_id:\n%s", cy)
 	}
 }
 
@@ -351,6 +351,137 @@ func TestScopeParams_NilParams_Scoped(t *testing.T) {
 	}
 }
 
+func TestCypherFor_NodeDelete_VersionGated(t *testing.T) {
+	cy, params, err := cypherFor(projection.NodeDelete{Label: "Asset", ID: "A1", Version: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cy, "WHERE coalesce(n.version, 0) <= $version") || !strings.Contains(cy, "DETACH DELETE n") {
+		t.Fatalf("versioned NodeDelete missing gate:\n%s", cy)
+	}
+	if params["version"] != int64(5) {
+		t.Fatalf("params = %v, want version=5", params)
+	}
+
+	// Unversioned (<= 0) deletes unconditionally for backward compatibility.
+	cy2, params2, err := cypherFor(projection.NodeDelete{Label: "Asset", ID: "A1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cy2, "WHERE") {
+		t.Fatalf("unversioned NodeDelete must not gate:\n%s", cy2)
+	}
+	if _, hasVer := params2["version"]; hasVer {
+		t.Fatalf("unversioned NodeDelete must not pass version param: %v", params2)
+	}
+}
+
+func TestCypherFor_NodeUpsertRemoveLabels(t *testing.T) {
+	cy, _, err := cypherFor(projection.NodeUpsert{
+		Label: "Node", ExtraLabels: []string{"Valve"}, RemoveLabels: []string{"Pump", "Valve"},
+		ID: "n1", Props: map[string]any{"name": "x"}, Version: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cy, "REMOVE n:Pump") {
+		t.Fatalf("expected REMOVE n:Pump:\n%s", cy)
+	}
+	if strings.Contains(cy, "REMOVE n:Valve") {
+		t.Fatalf("label present in ExtraLabels must not be removed:\n%s", cy)
+	}
+	if strings.Index(cy, "WHERE coalesce(n.version, 0) <= $version") > strings.Index(cy, "REMOVE n:Pump") {
+		t.Fatalf("REMOVE must appear after version gate:\n%s", cy)
+	}
+
+	// Removing primary identity label must be rejected.
+	if _, _, err := cypherFor(projection.NodeUpsert{Label: "Node", RemoveLabels: []string{"Node"}, ID: "n1", Version: 1}); err == nil {
+		t.Fatal("removing primary identity label must error")
+	}
+	// Invalid RemoveLabels identifier must be rejected.
+	if _, _, err := cypherFor(projection.NodeUpsert{Label: "Node", RemoveLabels: []string{"bad-label"}, ID: "n1", Version: 1}); err == nil {
+		t.Fatal("invalid RemoveLabel must error")
+	}
+}
+
+func TestCypherFor_RelUpsert_OrphanCleanupAndEntity(t *testing.T) {
+	cy, params, err := cypherFor(projection.RelUpsert{
+		ID: "e1", Entity: "edge_link", Type: "CONFIRMED",
+		FromLabel: "Node", FromID: "a", ToLabel: "Node", ToID: "b",
+		Props: map[string]any{"status": "confirmed"}, Version: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"OPTIONAL MATCH ()-[existing {id: $rel_id}]->()",
+		"WHERE existing._entity = $entity OR existing._entity IS NULL",
+		"WHERE max_v <= $version",
+		"MERGE (from)-[r:CONFIRMED {id: $rel_id, _entity: $entity}]->(to)",
+		"r._entity = $entity",
+		"OPTIONAL MATCH (s)-[stale {id: $rel_id}]->(t)",
+		"type(stale) <> $rel_type",
+		"AND (stale._entity = $entity OR stale._entity IS NULL)",
+		"DELETE stale",
+	} {
+		if !strings.Contains(cy, want) {
+			t.Fatalf("RelUpsert cypher missing %q:\n%s", want, cy)
+		}
+	}
+	if params["entity"] != "edge_link" || params["rel_type"] != "CONFIRMED" || params["from_label"] != "Node" || params["to_label"] != "Node" {
+		t.Fatalf("unexpected params: %v", params)
+	}
+}
+
+func TestCypherFor_RelDelete_NarrowedByLabelsAndEntity(t *testing.T) {
+	cy, params, err := cypherFor(projection.RelDelete{
+		ID: "e1", Entity: "edge_link", FromLabel: "Site", ToLabel: "Asset", Version: 6,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"MATCH (:Site)-[r {id: $rel_id}]->(:Asset)",
+		"coalesce(r.version, 0) <= $version",
+		"(r._entity = $entity OR r._entity IS NULL)",
+		"DELETE r",
+	} {
+		if !strings.Contains(cy, want) {
+			t.Fatalf("RelDelete cypher missing %q:\n%s", want, cy)
+		}
+	}
+	if params["entity"] != "edge_link" || params["version"] != int64(6) {
+		t.Fatalf("unexpected params: %v", params)
+	}
+	if _, _, err := cypherFor(projection.RelDelete{ID: "e1", FromLabel: "bad-label", Version: 1}); err == nil {
+		t.Fatal("invalid FromLabel in RelDelete must error")
+	}
+}
+
+func TestCypherFor_NormalizesComplexProps(t *testing.T) {
+	cy, params, err := cypherFor(projection.NodeUpsert{
+		Label: "Asset", ID: "A1",
+		Props: map[string]any{
+			"meta": map[string]any{"k": "v"},
+			"cnt":  uint64(42),
+		},
+		Version: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cy, "n.meta = $p_meta") || !strings.Contains(cy, "n.cnt = $p_cnt") {
+		t.Fatalf("cypher missing normalized props:\n%s", cy)
+	}
+	metaStr, ok := params["p_meta"].(string)
+	if !ok || metaStr != `{"k":"v"}` {
+		t.Fatalf("p_meta = %#v, want JSON string", params["p_meta"])
+	}
+	if _, err := cypherParams(params); err != nil {
+		t.Fatalf("cypherParams failed on normalized props: %v", err)
+	}
+}
+
 func BenchmarkCypherFor_NodeUpsert(b *testing.B) {
 	mut := projection.NodeUpsert{
 		Label: "Asset", ID: "A1",
@@ -362,5 +493,177 @@ func BenchmarkCypherFor_NodeUpsert(b *testing.B) {
 		if _, _, err := cypherFor(mut); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestCypherFor_TombstonesAndEndpointGuards(t *testing.T) {
+	nu, nuParams, err := cypherFor(projection.NodeUpsert{
+		Label: "Asset", ID: "A1",
+		Props:   map[string]any{"name": "Pump", "tag": nil},
+		Version: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"OPTIONAL MATCH (t:_FabriqTombstone {id: $tomb_id})",
+		"WITH coalesce(t.version, 0) AS tomb_v",
+		"WHERE tomb_v < $version",
+		"n.tag = null",
+	} {
+		if !strings.Contains(nu, want) {
+			t.Fatalf("NodeUpsert missing %q:\n%s", want, nu)
+		}
+	}
+	if nuParams["tomb_id"] != nodeTombstoneID("Asset", "A1") {
+		t.Fatalf("tomb_id = %v", nuParams["tomb_id"])
+	}
+
+	nd, ndParams, err := cypherFor(projection.NodeDelete{Label: "Asset", ID: "A1", Version: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"MERGE (t:_FabriqTombstone {id: $tomb_id})",
+		"CASE WHEN coalesce(t.version, 0) < $version THEN $version ELSE t.version END",
+		"WHERE coalesce(n.version, 0) <= $version",
+		"DETACH DELETE n",
+	} {
+		if !strings.Contains(nd, want) {
+			t.Fatalf("versioned NodeDelete missing %q:\n%s", want, nd)
+		}
+	}
+	if ndParams["tomb_id"] != nodeTombstoneID("Asset", "A1") {
+		t.Fatalf("NodeDelete tomb_id = %v", ndParams["tomb_id"])
+	}
+
+	eu, euParams, err := cypherFor(projection.EdgeUpsert{
+		Rel: "LOCATED_AT", FromLabel: "Asset", FromID: "A1", ToLabel: "Site", ToID: "S1", Version: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"max(coalesce(sib.version, 0)) AS max_sib",
+		"OPTIONAL MATCH (tt:_FabriqTombstone {id: $to_tomb_id})",
+		"WHERE existing_to IS NOT NULL OR to_tomb = 0",
+	} {
+		if !strings.Contains(eu, want) {
+			t.Fatalf("EdgeUpsert missing %q:\n%s", want, eu)
+		}
+	}
+	if euParams["to_tomb_id"] != nodeTombstoneID("Site", "S1") {
+		t.Fatalf("EdgeUpsert to_tomb_id = %v", euParams["to_tomb_id"])
+	}
+
+	ru, ruParams, err := cypherFor(projection.RelUpsert{
+		ID: "E1", Entity: "link", Type: "SIMILAR", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Version: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"OPTIONAL MATCH (t:_FabriqTombstone {id: $tomb_id})",
+		"OPTIONAL MATCH (ta:_FabriqTombstone {id: $tomb_any_id})",
+		"WHERE max_v <= $version AND tomb_v < $version",
+		"OPTIONAL MATCH (ft:_FabriqTombstone {id: $from_tomb_id})",
+		"OPTIONAL MATCH (tt:_FabriqTombstone {id: $to_tomb_id})",
+		"WHERE (existing_from IS NOT NULL OR from_tomb = 0) AND (existing_to IS NOT NULL OR to_tomb = 0)",
+	} {
+		if !strings.Contains(ru, want) {
+			t.Fatalf("RelUpsert missing %q:\n%s", want, ru)
+		}
+	}
+	if ruParams["tomb_id"] != relTombstoneID("link", "E1") || ruParams["tomb_any_id"] != relTombstoneID("", "E1") {
+		t.Fatalf("RelUpsert tomb params = %v", ruParams)
+	}
+
+	rd, rdParams, err := cypherFor(projection.RelDelete{ID: "E1", Entity: "link", Version: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"MERGE (t:_FabriqTombstone {id: $tomb_id})",
+		"CASE WHEN coalesce(t.version, 0) < $version THEN $version ELSE t.version END",
+		"DELETE r",
+	} {
+		if !strings.Contains(rd, want) {
+			t.Fatalf("RelDelete missing %q:\n%s", want, rd)
+		}
+	}
+	if rdParams["tomb_id"] != relTombstoneID("link", "E1") {
+		t.Fatalf("RelDelete tomb_id = %v", rdParams["tomb_id"])
+	}
+}
+
+func TestRowsToVersions_ExcludesZeroAndNegativeVersions(t *testing.T) {
+	got := rowsToVersions([]map[string]any{
+		{"id": "STUB", "version": int64(0)},
+		{"id": "NEG", "version": int64(-1)},
+		{"id": "REAL", "version": int64(2)},
+	})
+	if len(got) != 1 || got["REAL"] != 2 {
+		t.Fatalf("rowsToVersions = %v, want map[REAL:2]", got)
+	}
+}
+
+func TestCypherFor_AdversarialParityFixes(t *testing.T) {
+	// EdgeUpsert must ignore reified edges (.id IS NULL) and check target label.
+	eu, euParams, err := cypherFor(projection.EdgeUpsert{
+		Rel: "RELATED", FromLabel: "Asset", FromID: "A1", ToLabel: "Zone", ToID: "X", Version: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"WHERE sib.id IS NULL",
+		"stale.id IS NULL",
+		"NOT ($to_label IN labels(old))",
+	} {
+		if !strings.Contains(eu, want) {
+			t.Fatalf("EdgeUpsert missing %q:\n%s", want, eu)
+		}
+	}
+	if euParams["to_label"] != "Zone" {
+		t.Fatalf("EdgeUpsert to_label = %v", euParams["to_label"])
+	}
+
+	// EdgeDelete must only delete FK edges (r.id IS NULL).
+	ed, _, err := cypherFor(projection.EdgeDelete{
+		Rel: "RELATED", FromLabel: "Asset", FromID: "A1", Version: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ed, "r.id IS NULL") {
+		t.Fatalf("EdgeDelete missing r.id IS NULL:\n%s", ed)
+	}
+
+	// RelUpsert with Entity != "" must clean up legacy untagged edges (stale._entity IS NULL).
+	ru, _, err := cypherFor(projection.RelUpsert{
+		ID: "E1", Entity: "link", Type: "SIMILAR", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Version: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ru, "stale._entity IS NULL)") {
+		t.Fatalf("RelUpsert missing legacy _entity upgrade predicate:\n%s", ru)
+	}
+
+	// Empty RelUpsert.ID / RelDelete.ID must be rejected.
+	if _, _, err := cypherFor(projection.RelUpsert{ID: "", Type: "SIMILAR", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Version: 1}); err == nil {
+		t.Fatal("expected error for empty RelUpsert.ID")
+	}
+	if _, _, err := cypherFor(projection.RelDelete{ID: "", Version: 1}); err == nil {
+		t.Fatal("expected error for empty RelDelete.ID")
+	}
+
+	// Narrowed RelDelete (FromLabel set, Entity == "") must NOT emit global wildcard tombstone.
+	rd, rdParams, err := cypherFor(projection.RelDelete{ID: "E1", FromLabel: "Asset", Version: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rd, "_FabriqTombstone") || rdParams["tomb_id"] != nil {
+		t.Fatalf("narrowed unscoped RelDelete must not write wildcard tombstone:\n%s\nparams=%v", rd, rdParams)
 	}
 }

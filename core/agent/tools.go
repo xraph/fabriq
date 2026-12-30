@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/xraph/fabriq/core/query"
+	"github.com/xraph/fabriq/core/tenant"
 )
 
 // Tool is a transport-neutral agent tool descriptor. The MCP adapter maps each
@@ -159,6 +160,9 @@ func (t *Toolkit) graphTraverseTool() Tool {
 		Description: "Run a read-only openCypher traversal (caller-supplied) returning column-keyed rows.",
 		InputSchema: json.RawMessage(`{"type":"object","required":["cypher"],"properties":{"cypher":{"type":"string"},"params":{"type":"object"}}}`),
 		Handler: func(ctx context.Context, args json.RawMessage) (any, error) {
+			if _, scoped := tenant.ScopeFromContext(ctx); scoped {
+				return nil, fmt.Errorf("agent: graph_traverse is not permitted for scoped contexts; use recall instead")
+			}
 			var a struct {
 				Cypher string         `json:"cypher"`
 				Params map[string]any `json:"params"`

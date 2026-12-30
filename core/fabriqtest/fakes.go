@@ -549,33 +549,73 @@ func appendRow(slice reflect.Value, elemIsPtr bool, elemType reflect.Type, ent *
 
 // FakeNode is an inspectable graph node.
 type FakeNode struct {
-	Props   map[string]any
-	Version int64
+	Props       map[string]any
+	ExtraLabels []string
+	Version     int64
+}
+
+// FakeRel is an inspectable reified relationship.
+type FakeRel struct {
+	ID        string
+	Entity    string
+	Type      string
+	FromLabel string
+	FromID    string
+	ToLabel   string
+	ToID      string
+	Props     map[string]any
+	Version   int64
 }
 
 type edgeKey struct {
 	rel, fromLabel, fromID, toLabel, toID string
 }
 
+type relMapKey struct {
+	entity, id string
+}
+
+func nodeTombKey(label, id string) string {
+	return fmt.Sprintf("node:%d:%s:%d:%s", len(label), label, len(id), id)
+}
+
+func relTombKey(entity, id string) string {
+	return fmt.Sprintf("rel:%d:%s:%d:%s", len(entity), entity, len(id), id)
+}
+
 type memGraph struct {
-	nodes map[string]map[string]FakeNode // label -> id -> node
-	edges map[edgeKey]int64              // -> version
+	nodes      map[string]map[string]FakeNode // label -> id -> node
+	edges      map[edgeKey]int64              // -> version
+	rels       map[relMapKey]FakeRel          // (entity, rel id) -> reified rel
+	tombstones map[string]int64               // tombstone key -> max deleted version
+}
+
+type cannedTable struct {
+	cols []string
+	rows [][]any
 }
 
 // FakeGraph applies engine-neutral mutations to an in-memory property
 // graph with the same version gating real adapters implement, and serves
 // canned responses for raw Cypher (fakes do not parse Cypher).
 type FakeGraph struct {
-	mu     sync.RWMutex
-	reg    *registry.Registry
-	rel    query.RelationalQuerier
-	graphs map[string]*memGraph
-	canned map[string][]string
+	mu         sync.RWMutex
+	reg        *registry.Registry
+	rel        query.RelationalQuerier
+	graphs     map[string]*memGraph
+	canned     map[string][]string
+	cannedRows map[string]cannedTable
 }
 
 // NewFakeGraph builds a graph fake hydrating through rel.
 func NewFakeGraph(reg *registry.Registry, rel query.RelationalQuerier) *FakeGraph {
-	return &FakeGraph{reg: reg, rel: rel, graphs: map[string]*memGraph{}, canned: map[string][]string{}}
+	return &FakeGraph{
+		reg:        reg,
+		rel:        rel,
+		graphs:     map[string]*memGraph{},
+		canned:     map[string][]string{},
+		cannedRows: map[string]cannedTable{},
+	}
 }
 
 // Cann registers the id list a Cypher string returns (exact match).
@@ -585,20 +625,30 @@ func (g *FakeGraph) Cann(cypher string, ids []string) {
 	g.canned[cypher] = ids
 }
 
+// CannRows registers a tabular result for a Cypher string (exact match).
+func (g *FakeGraph) CannRows(cypher string, cols []string, rows [][]any) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.cannedRows[cypher] = cannedTable{cols: cols, rows: rows}
+}
+
 // Query implements query.GraphQuerier for canned traversals.
 func (g *FakeGraph) Query(_ context.Context, cypher string, _ map[string]any, into any) error {
 	g.mu.RLock()
-	ids, ok := g.canned[cypher]
+	tbl, hasRows := g.cannedRows[cypher]
+	ids, hasIDs := g.canned[cypher]
 	g.mu.RUnlock()
-	if !ok {
+	if hasRows {
+		return query.ScanGraphRows(tbl.cols, tbl.rows, into)
+	}
+	if !hasIDs {
 		return fmt.Errorf("fabriq: FakeGraph has no canned response for query %q; register one with Cann", cypher)
 	}
-	dest, isIDs := into.(*[]string)
-	if !isIDs {
-		return fmt.Errorf("fabriq: FakeGraph canned queries scan into *[]string, got %T", into)
+	rows := make([][]any, len(ids))
+	for i, id := range ids {
+		rows[i] = []any{id}
 	}
-	*dest = append(*dest, ids...)
-	return nil
+	return query.ScanGraphRows([]string{"id"}, rows, into)
 }
 
 // TraverseAndHydrate composes the canned traversal with one batched
@@ -622,50 +672,224 @@ func (g *FakeGraph) ApplyMutations(ctx context.Context, target string, muts []pr
 	defer g.mu.Unlock()
 	mg, ok := g.graphs[target]
 	if !ok {
-		mg = &memGraph{nodes: map[string]map[string]FakeNode{}, edges: map[edgeKey]int64{}}
+		mg = &memGraph{
+			nodes:      map[string]map[string]FakeNode{},
+			edges:      map[edgeKey]int64{},
+			rels:       map[relMapKey]FakeRel{},
+			tombstones: map[string]int64{},
+		}
 		g.graphs[target] = mg
+	} else if mg.tombstones == nil {
+		mg.tombstones = map[string]int64{}
+	}
+	setTombstone := func(key string, version int64) {
+		if version > mg.tombstones[key] {
+			mg.tombstones[key] = version
+		}
 	}
 	for _, m := range muts {
 		switch mut := m.(type) {
 		case projection.NodeUpsert:
+			if mg.tombstones[nodeTombKey(mut.Label, mut.ID)] >= mut.Version {
+				continue // tombstoned at >= incoming version
+			}
 			byID, ok := mg.nodes[mut.Label]
 			if !ok {
 				byID = map[string]FakeNode{}
 				mg.nodes[mut.Label] = byID
 			}
-			if cur, exists := byID[mut.ID]; exists && cur.Version >= mut.Version {
+			cur, exists := byID[mut.ID]
+			if exists && cur.Version > mut.Version {
 				continue // idempotency gate
 			}
-			props := make(map[string]any, len(mut.Props))
+			props := make(map[string]any, len(cur.Props)+len(mut.Props))
+			if exists {
+				for k, v := range cur.Props {
+					props[k] = v
+				}
+			}
 			for k, v := range mut.Props {
+				if k == "id" || k == "version" {
+					continue
+				}
+				if v == nil {
+					delete(props, k)
+					continue
+				}
 				props[k] = v
 			}
-			byID[mut.ID] = FakeNode{Props: props, Version: mut.Version}
+			props["id"] = mut.ID
+			props["version"] = mut.Version
+			labelSet := map[string]struct{}{}
+			if exists && !mut.ReplaceExtraLabels {
+				for _, l := range cur.ExtraLabels {
+					labelSet[l] = struct{}{}
+				}
+			}
+			for _, l := range mut.RemoveLabels {
+				if l != mut.Label {
+					delete(labelSet, l)
+				}
+			}
+			for _, l := range mut.ExtraLabels {
+				if l != "" && l != mut.Label {
+					labelSet[l] = struct{}{}
+				}
+			}
+			var extras []string
+			for l := range labelSet {
+				extras = append(extras, l)
+			}
+			byID[mut.ID] = FakeNode{Props: props, ExtraLabels: extras, Version: mut.Version}
 		case projection.EdgeUpsert:
+			from, hasFrom := mg.nodes[mut.FromLabel][mut.FromID]
+			if !hasFrom || from.Version > mut.Version {
+				continue
+			}
 			k := edgeKey{mut.Rel, mut.FromLabel, mut.FromID, mut.ToLabel, mut.ToID}
-			if cur, exists := mg.edges[k]; exists && cur >= mut.Version {
+			if cur, exists := mg.edges[k]; exists && cur > mut.Version {
 				continue
 			}
 			// An aggregate has at most one outgoing edge per relationship
-			// (FK semantics): replace any previous target.
-			for old := range mg.edges {
-				if old.rel == mut.Rel && old.fromLabel == mut.FromLabel && old.fromID == mut.FromID {
+			// (FK semantics): replace any previous target whose version <= mut.Version.
+			skip := false
+			for old, ov := range mg.edges {
+				if old.rel == mut.Rel && old.fromLabel == mut.FromLabel && old.fromID == mut.FromID && old != k {
+					if ov > mut.Version {
+						skip = true
+						break
+					}
 					delete(mg.edges, old)
 				}
 			}
+			if skip {
+				continue
+			}
+			_, hasTo := mg.nodes[mut.ToLabel][mut.ToID]
+			if !hasTo && mg.tombstones[nodeTombKey(mut.ToLabel, mut.ToID)] > 0 {
+				delete(mg.edges, k)
+				continue
+			}
 			mg.edges[k] = mut.Version
 		case projection.NodeDelete:
+			if mut.Version > 0 {
+				setTombstone(nodeTombKey(mut.Label, mut.ID), mut.Version)
+			}
+			if cur, exists := mg.nodes[mut.Label][mut.ID]; exists && mut.Version > 0 && cur.Version > mut.Version {
+				continue // stale delete ignored
+			}
 			delete(mg.nodes[mut.Label], mut.ID)
 			for k := range mg.edges {
 				if (k.fromLabel == mut.Label && k.fromID == mut.ID) || (k.toLabel == mut.Label && k.toID == mut.ID) {
 					delete(mg.edges, k)
 				}
 			}
+			for id, r := range mg.rels {
+				if (r.FromLabel == mut.Label && r.FromID == mut.ID) || (r.ToLabel == mut.Label && r.ToID == mut.ID) {
+					delete(mg.rels, id)
+				}
+			}
 		case projection.EdgeDelete:
-			for k := range mg.edges {
+			for k, v := range mg.edges {
 				if k.rel == mut.Rel && k.fromLabel == mut.FromLabel && k.fromID == mut.FromID {
+					if v > mut.Version {
+						continue
+					}
 					delete(mg.edges, k)
 				}
+			}
+		case projection.RelUpsert:
+			if mut.ID == "" {
+				return fmt.Errorf("fabriq: rel upsert requires non-empty id")
+			}
+			tombV := mg.tombstones[relTombKey(mut.Entity, mut.ID)]
+			if mut.Entity != "" {
+				if anyV := mg.tombstones[relTombKey("", mut.ID)]; anyV > tombV {
+					tombV = anyV
+				}
+			}
+			if tombV >= mut.Version {
+				continue // tombstoned at >= incoming version
+			}
+			rk := relMapKey{entity: mut.Entity, id: mut.ID}
+			var prevRel FakeRel
+			var hadSameShape bool
+			if cur, exists := mg.rels[rk]; exists {
+				if cur.Version > mut.Version {
+					continue // stale replay ignored
+				}
+				if cur.Type == mut.Type && cur.FromLabel == mut.FromLabel && cur.FromID == mut.FromID &&
+					cur.ToLabel == mut.ToLabel && cur.ToID == mut.ToID {
+					prevRel = cur
+					hadSameShape = true
+				}
+			}
+			// Guard against stale cross-entity legacy entry when Entity is set.
+			if mut.Entity != "" {
+				legacy := relMapKey{entity: "", id: mut.ID}
+				if cur, exists := mg.rels[legacy]; exists && cur.Version > mut.Version {
+					continue
+				}
+				delete(mg.rels, legacy)
+			}
+			delete(mg.rels, rk)
+			_, hasFrom := mg.nodes[mut.FromLabel][mut.FromID]
+			_, hasTo := mg.nodes[mut.ToLabel][mut.ToID]
+			if (!hasFrom && mg.tombstones[nodeTombKey(mut.FromLabel, mut.FromID)] > 0) ||
+				(!hasTo && mg.tombstones[nodeTombKey(mut.ToLabel, mut.ToID)] > 0) {
+				continue
+			}
+			rprops := make(map[string]any, len(prevRel.Props)+len(mut.Props))
+			if hadSameShape {
+				for k, v := range prevRel.Props {
+					rprops[k] = v
+				}
+			}
+			for k, v := range mut.Props {
+				if v == nil {
+					delete(rprops, k)
+					continue
+				}
+				rprops[k] = v
+			}
+			mg.rels[rk] = FakeRel{
+				ID:        mut.ID,
+				Entity:    mut.Entity,
+				Type:      mut.Type,
+				FromLabel: mut.FromLabel,
+				FromID:    mut.FromID,
+				ToLabel:   mut.ToLabel,
+				ToID:      mut.ToID,
+				Props:     rprops,
+				Version:   mut.Version,
+			}
+		case projection.RelDelete:
+			if mut.ID == "" {
+				return fmt.Errorf("fabriq: rel delete requires non-empty id")
+			}
+			if mut.Version > 0 && (mut.Entity != "" || (mut.FromLabel == "" && mut.ToLabel == "")) {
+				setTombstone(relTombKey(mut.Entity, mut.ID), mut.Version)
+			}
+			for rk, cur := range mg.rels {
+				if rk.id != mut.ID {
+					continue
+				}
+				if cur.Version > mut.Version {
+					continue
+				}
+				if mut.Entity != "" && cur.Entity != "" && cur.Entity != mut.Entity {
+					continue
+				}
+				if mut.FromLabel != "" && cur.FromLabel != mut.FromLabel {
+					continue
+				}
+				if mut.ToLabel != "" && cur.ToLabel != mut.ToLabel {
+					continue
+				}
+				if mut.Version > 0 && mut.Entity == "" && cur.Entity != "" {
+					setTombstone(relTombKey(cur.Entity, mut.ID), mut.Version)
+				}
+				delete(mg.rels, rk)
 			}
 		case projection.DocIndex, projection.DocDeindex:
 			return fmt.Errorf("fabriq: search mutations sent to the graph port")
@@ -674,6 +898,45 @@ func (g *FakeGraph) ApplyMutations(ctx context.Context, target string, muts []pr
 		}
 	}
 	return nil
+}
+
+// HasLabel reports whether the node carries extraLabel (or matches primaryLabel).
+func (g *FakeGraph) HasLabel(target, primaryLabel, id, extraLabel string) bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	mg, ok := g.graphs[target]
+	if !ok {
+		return false
+	}
+	n, ok := mg.nodes[primaryLabel][id]
+	if !ok {
+		return false
+	}
+	if extraLabel == primaryLabel {
+		return true
+	}
+	for _, l := range n.ExtraLabels {
+		if l == extraLabel {
+			return true
+		}
+	}
+	return false
+}
+
+// Rel inspects a reified relationship by id in a target graph.
+func (g *FakeGraph) Rel(target, id string) (FakeRel, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	mg, ok := g.graphs[target]
+	if !ok {
+		return FakeRel{}, false
+	}
+	for rk, r := range mg.rels {
+		if rk.id == id {
+			return r, true
+		}
+	}
+	return FakeRel{}, false
 }
 
 // Node inspects a node in a target graph.
@@ -1070,15 +1333,25 @@ func cosine(a, b []float32) float64 {
 // --- FakeProjectionState (projection.StateReader) ------------------------------------
 
 // FakeProjectionState tracks applied versions per aggregate for
-// WaitForProjection tests; projection consumers (or tests) advance it with
-// SetApplied.
+// WaitForProjection tests and projection_state bookkeeping for Rebuilder tests;
+// projection consumers (or tests) advance applied versions with SetApplied.
 type FakeProjectionState struct {
 	mu      sync.RWMutex
-	applied map[string]int64 // tenant|projection|aggregate|aggID -> version
+	applied map[string]int64            // tenant|projection|aggregate|aggID -> version
+	states  map[string]projection.State // tenant|projection -> state
 }
+
+var (
+	_ projection.StateRepo            = (*FakeProjectionState)(nil)
+	_ projection.ConditionalStateRepo = (*FakeProjectionState)(nil)
+)
 
 func stateKey(tenantID, proj, aggregate, aggID string) string {
 	return tenantID + "|" + proj + "|" + aggregate + "|" + aggID
+}
+
+func projStateKey(tenantID, proj string) string {
+	return tenantID + "|" + proj
 }
 
 // SetApplied records that a projection has applied an aggregate version
@@ -1086,6 +1359,9 @@ func stateKey(tenantID, proj, aggregate, aggID string) string {
 func (f *FakeProjectionState) SetApplied(_ context.Context, tenantID, proj, aggregate, aggID string, version int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.applied == nil {
+		f.applied = map[string]int64{}
+	}
 	if version > f.applied[stateKey(tenantID, proj, aggregate, aggID)] {
 		f.applied[stateKey(tenantID, proj, aggregate, aggID)] = version
 	}
@@ -1097,6 +1373,70 @@ func (f *FakeProjectionState) AppliedVersion(_ context.Context, tenantID, proj, 
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	return f.applied[stateKey(tenantID, proj, aggregate, aggID)], nil
+}
+
+// Get implements projection.StateRepo.
+func (f *FakeProjectionState) Get(_ context.Context, tenantID, proj string) (projection.State, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if st, ok := f.states[projStateKey(tenantID, proj)]; ok {
+		return st, nil
+	}
+	return projection.State{TenantID: tenantID, Projection: proj, ModelVersion: 1, Status: "live"}, nil
+}
+
+// Upsert implements projection.StateRepo.
+func (f *FakeProjectionState) Upsert(_ context.Context, s projection.State) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.states == nil {
+		f.states = map[string]projection.State{}
+	}
+	f.states[projStateKey(s.TenantID, s.Projection)] = s
+	return nil
+}
+
+// TryStartRebuild implements projection.ConditionalStateRepo.
+func (f *FakeProjectionState) TryStartRebuild(_ context.Context, tenantID, proj string) (prev projection.State, acquired bool, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.states == nil {
+		f.states = map[string]projection.State{}
+	}
+	key := projStateKey(tenantID, proj)
+	cur, ok := f.states[key]
+	if !ok {
+		cur = projection.State{TenantID: tenantID, Projection: proj, ModelVersion: 1, Status: "live"}
+	}
+	if cur.Status == "building" {
+		return cur, false, nil
+	}
+	building := cur
+	building.Status = "building"
+	f.states[key] = building
+	return cur, true, nil
+}
+
+// CompareAndSwap implements projection.ConditionalStateRepo.
+func (f *FakeProjectionState) CompareAndSwap(_ context.Context, expected, next projection.State) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.states == nil {
+		f.states = map[string]projection.State{}
+	}
+	key := projStateKey(expected.TenantID, expected.Projection)
+	cur, ok := f.states[key]
+	if !ok {
+		cur = projection.State{TenantID: expected.TenantID, Projection: expected.Projection, ModelVersion: 1, Status: "live"}
+	}
+	if cur.ModelVersion != expected.ModelVersion || cur.Status != expected.Status || cur.TargetName != expected.TargetName {
+		return false, nil
+	}
+	if cur.EventVersion > next.EventVersion {
+		next.EventVersion = cur.EventVersion
+	}
+	f.states[key] = next
+	return true, nil
 }
 
 // --- FakeDocumentStore (document.Store) ----------------------------------------------

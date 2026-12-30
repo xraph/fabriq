@@ -88,7 +88,7 @@ func (e *Extension) runCatalogSweeper() error {
 	e.mu.Lock()
 	fab := e.fab
 	e.mu.Unlock()
-	if stores.Falkor != nil {
+	if stores.GraphConfigured() {
 		gengine, err := stores.GraphEngine(e.reg, fab.Upcasters())
 		if err != nil {
 			cancel()
@@ -207,7 +207,7 @@ func (e *Extension) runCatalogSweeper() error {
 	// iterates AllTenants and reconciles each tenant's projections against
 	// the shared sinks. Same lock key as the static worker's reconciler.
 	reconcileInterval := e.cfg.ReconcileInterval
-	if reconcileInterval > 0 && (stores.Falkor != nil || stores.SearchConfigured()) {
+	if reconcileInterval > 0 && (stores.GraphConfigured() || stores.SearchConfigured()) {
 		reconElector := stores.Catalog.Elector(postgres.LockKeyReconciler)
 		wg.Add(1)
 		go func() {

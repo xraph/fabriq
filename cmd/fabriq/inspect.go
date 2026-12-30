@@ -107,8 +107,8 @@ func rebuildCommand() cli.Command {
 		cfg := operatorStoreConfig(ctx, dsn)
 		switch proj {
 		case "graph":
-			if cfg.FalkorDB.Addr == "" {
-				return usageError("--falkordb (or FABRIQ_FALKORDB_ADDR) is required for graph rebuilds")
+			if cfg.FalkorDB.Addr == "" && cfg.Graph.Backend != "postgres" && cfg.Graph.Backend != "memory" {
+				return usageError("--falkordb (or FABRIQ_FALKORDB_ADDR) is required for graph rebuilds (or set FABRIQ_GRAPH_BACKEND=postgres|memory)")
 			}
 		case "search":
 			if len(cfg.Elasticsearch.Addrs) == 0 && len(cfg.OpenSearch.Addrs) == 0 {
@@ -173,8 +173,8 @@ func rebuildCommand() cli.Command {
 		}
 		cfg := operatorStoreConfig(ctx, dsn)
 		tenantID := ctx.String("tenant")
-		if tenantID == "" || cfg.FalkorDB.Addr == "" {
-			return usageError("--tenant and --falkordb (or FABRIQ_FALKORDB_ADDR) are required")
+		if tenantID == "" || (cfg.FalkorDB.Addr == "" && cfg.Graph.Backend != "postgres" && cfg.Graph.Backend != "memory") {
+			return usageError("--tenant and --falkordb (or FABRIQ_FALKORDB_ADDR) are required (or set FABRIQ_GRAPH_BACKEND=postgres|memory)")
 		}
 		r, err := operatorRegistry(os.Getenv, &cfg)
 		if err != nil {
@@ -217,8 +217,8 @@ func reconcileCommand() cli.Command {
 			return cliError("--tenant is required")
 		}
 		cfg := operatorStoreConfig(ctx, dsn)
-		if cfg.FalkorDB.Addr == "" && len(cfg.Elasticsearch.Addrs) == 0 && len(cfg.OpenSearch.Addrs) == 0 {
-			return cliError("nothing to reconcile: pass --falkordb and/or --elasticsearch")
+		if cfg.FalkorDB.Addr == "" && cfg.Graph.Backend != "postgres" && cfg.Graph.Backend != "memory" && len(cfg.Elasticsearch.Addrs) == 0 && len(cfg.OpenSearch.Addrs) == 0 {
+			return cliError("nothing to reconcile: pass --falkordb, FABRIQ_GRAPH_BACKEND=postgres, and/or --elasticsearch")
 		}
 		r, err := operatorRegistry(os.Getenv, &cfg)
 		if err != nil {
@@ -255,7 +255,7 @@ func reconcileCommand() cli.Command {
 			return nil
 		}
 
-		if stores.Falkor != nil {
+		if stores.GraphConfigured() {
 			rec, err := stores.GraphReconciler(r)
 			if err != nil {
 				return err

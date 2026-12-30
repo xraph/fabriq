@@ -3,6 +3,7 @@ package projection
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/xraph/fabriq/core/event"
 	"github.com/xraph/fabriq/core/tenant"
@@ -33,13 +34,19 @@ type TargetSink interface {
 //     Readers resolve targets through projection_state, so the flip is
 //     atomic for them.
 //  4. Finalize (after soak): drop the old target, status=live.
+const defaultRebuildBatchSize = 256
+
 type Rebuilder struct {
-	Projection string // "graph" | "search"
+	mu         sync.Mutex // fallback serialization when State does not implement ConditionalStateRepo
+	Projection string     // "graph" | "search"
 	State      StateRepo
 	Sink       TargetSink
 	Applier    Applier
 	Custom     []CustomApplier // MUST mirror the live Engine.Custom so rebuilds stay identical
 	Snapshot   Snapshotter
+	// BatchSize bounds how many mutations are buffered before flushing to
+	// Sink.ApplyMutations during snapshot replay (<= 0 defaults to 256).
+	BatchSize int
 	// TargetName derives the versioned build target (registry naming).
 	TargetName func(tenantID string, modelVersion int) string
 	// OnFlip runs right after the state pointer flips — the seam for
@@ -55,26 +62,66 @@ func (r *Rebuilder) Rebuild(ctx context.Context, tenantID string) (oldTarget, ne
 	if r.State == nil || r.Sink == nil || r.Applier == nil || r.Snapshot == nil || r.TargetName == nil {
 		return "", "", fmt.Errorf("fabriq: rebuilder %q not fully wired", r.Projection)
 	}
-	st, err := r.State.Get(ctx, tenantID, r.Projection)
-	if err != nil {
-		return "", "", err
-	}
-	if st.Status == "building" {
-		return "", "", fmt.Errorf("fabriq: rebuild already in progress for %s/%s", tenantID, r.Projection)
-	}
-	oldTarget = st.TargetName
-	buildVersion := st.ModelVersion + 1
-	newTarget = r.TargetName(tenantID, buildVersion)
 
-	// Building marker first: the live engine starts dual-applying NOW, so
-	// everything after the snapshot watermark reaches the new target.
-	st.Status = "building"
-	if upErr := r.State.Upsert(ctx, st); upErr != nil {
-		return "", "", upErr
+	var prevState, buildingState State
+	cs, hasCAS := r.State.(ConditionalStateRepo)
+	if hasCAS {
+		var acquired bool
+		prevState, acquired, err = cs.TryStartRebuild(ctx, tenantID, r.Projection)
+		if err != nil {
+			return "", "", err
+		}
+		if !acquired {
+			return "", "", fmt.Errorf("fabriq: rebuild already in progress for %s/%s", tenantID, r.Projection)
+		}
+		buildingState = prevState
+		buildingState.Status = "building"
+	} else {
+		r.mu.Lock()
+		st, gerr := r.State.Get(ctx, tenantID, r.Projection)
+		if gerr != nil {
+			r.mu.Unlock()
+			return "", "", gerr
+		}
+		if st.Status == "building" {
+			r.mu.Unlock()
+			return "", "", fmt.Errorf("fabriq: rebuild already in progress for %s/%s", tenantID, r.Projection)
+		}
+		prevState = st
+		buildingState = st
+		buildingState.Status = "building"
+		if upErr := r.State.Upsert(ctx, buildingState); upErr != nil {
+			r.mu.Unlock()
+			return "", "", upErr
+		}
+		r.mu.Unlock()
 	}
+
+	oldTarget = prevState.TargetName
+	buildVersion := prevState.ModelVersion + 1
+	newTarget = r.TargetName(tenantID, buildVersion)
+	ownedState := buildingState
+
 	revert := func() {
-		st.Status = "live"
-		_ = r.State.Upsert(context.WithoutCancel(ctx), st)
+		bgCtx := context.WithoutCancel(ctx)
+		if hasCAS {
+			_, _ = cs.CompareAndSwap(bgCtx, ownedState, prevState)
+			return
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		cur, gerr := r.State.Get(bgCtx, tenantID, r.Projection)
+		if gerr != nil {
+			return
+		}
+		if cur.ModelVersion != ownedState.ModelVersion || cur.Status != ownedState.Status || cur.TargetName != ownedState.TargetName {
+			return
+		}
+		restore := prevState
+		if cur.EventVersion > restore.EventVersion {
+			restore.EventVersion = cur.EventVersion
+		}
+		_ = r.State.Upsert(bgCtx, restore)
 	}
 
 	tctx, err := tenant.WithTenant(ctx, tenantID)
@@ -90,29 +137,98 @@ func (r *Rebuilder) Rebuild(ctx context.Context, tenantID string) (oldTarget, ne
 	}
 
 	// Snapshot replay. Payloads are current-shape: no upcasters here.
+	batchSize := r.BatchSize
+	if batchSize <= 0 {
+		batchSize = defaultRebuildBatchSize
+	}
+	batch := make([]Mutation, 0, batchSize)
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if ferr := r.Sink.ApplyMutations(tctx, newTarget, batch); ferr != nil {
+			return ferr
+		}
+		batch = batch[:0]
+		return nil
+	}
 	err = r.Snapshot.SnapshotEntities(ctx, tenantID, func(env event.Envelope) error {
 		muts, aerr := ApplyChain(r.Applier, r.Custom, r.Projection, env)
 		if aerr != nil || len(muts) == 0 {
 			return aerr
 		}
-		return r.Sink.ApplyMutations(tctx, newTarget, muts)
+		for _, m := range muts {
+			batch = append(batch, m)
+			if len(batch) >= batchSize {
+				if ferr := flush(); ferr != nil {
+					return ferr
+				}
+			}
+		}
+		return nil
 	})
+	if err == nil {
+		err = flush()
+	}
 	if err != nil {
 		revert()
 		return "", "", fmt.Errorf("fabriq: rebuild %s/%s: %w", tenantID, r.Projection, err)
 	}
 
 	// Flip the pointer: readers follow projection_state atomically.
+	// When OnFlip is configured, hold status="flipping" so a concurrent Finalize
+	// cannot drop oldTarget before the engine-side cutover finishes.
 	oldModel := buildVersion - 1
-	st.ModelVersion = buildVersion
-	st.TargetName = newTarget
-	st.Status = "soaking"
-	if err := r.State.Upsert(ctx, st); err != nil {
-		return "", "", err
-	}
+	targetStatus := "soaking"
 	if r.OnFlip != nil {
-		if err := r.OnFlip(ctx, tenantID, oldModel, buildVersion); err != nil {
-			return "", "", fmt.Errorf("fabriq: flip cutover %s/%s: %w", tenantID, r.Projection, err)
+		targetStatus = "flipping"
+	}
+	flippedState := buildingState
+	flippedState.ModelVersion = buildVersion
+	flippedState.TargetName = newTarget
+	flippedState.Status = targetStatus
+	if hasCAS {
+		swapped, serr := cs.CompareAndSwap(ctx, buildingState, flippedState)
+		if serr != nil {
+			revert()
+			return "", "", serr
+		}
+		if !swapped {
+			return "", "", fmt.Errorf("fabriq: rebuild %s/%s state modified concurrently before flip", tenantID, r.Projection)
+		}
+	} else {
+		r.mu.Lock()
+		uerr := r.State.Upsert(ctx, flippedState)
+		r.mu.Unlock()
+		if uerr != nil {
+			revert()
+			return "", "", uerr
+		}
+	}
+	ownedState = flippedState
+
+	if r.OnFlip != nil {
+		if ferr := r.OnFlip(ctx, tenantID, oldModel, buildVersion); ferr != nil {
+			revert()
+			return "", "", fmt.Errorf("fabriq: flip cutover %s/%s: %w", tenantID, r.Projection, ferr)
+		}
+		soakingState := flippedState
+		soakingState.Status = "soaking"
+		if hasCAS {
+			swapped, serr := cs.CompareAndSwap(ctx, flippedState, soakingState)
+			if serr != nil {
+				return "", "", serr
+			}
+			if !swapped {
+				return "", "", fmt.Errorf("fabriq: rebuild %s/%s state modified concurrently after flip", tenantID, r.Projection)
+			}
+		} else {
+			r.mu.Lock()
+			uerr := r.State.Upsert(ctx, soakingState)
+			r.mu.Unlock()
+			if uerr != nil {
+				return "", "", uerr
+			}
 		}
 	}
 	return oldTarget, newTarget, nil
@@ -126,15 +242,32 @@ func (r *Rebuilder) Finalize(ctx context.Context, tenantID, oldTarget string) er
 	if err != nil {
 		return err
 	}
+	if st.Status == "building" || st.Status == "flipping" {
+		return fmt.Errorf("fabriq: cannot finalize %s/%s while a rebuild is in progress", tenantID, r.Projection)
+	}
 	if oldTarget != "" && oldTarget != st.TargetName {
-		tctx, err := tenant.WithTenant(ctx, tenantID)
-		if err != nil {
-			return err
+		tctx, terr := tenant.WithTenant(ctx, tenantID)
+		if terr != nil {
+			return terr
 		}
-		if err := r.Sink.DropTarget(tctx, oldTarget); err != nil {
-			return err
+		if derr := r.Sink.DropTarget(tctx, oldTarget); derr != nil {
+			return derr
 		}
 	}
-	st.Status = "live"
-	return r.State.Upsert(ctx, st)
+	if st.Status == "live" {
+		return nil
+	}
+	liveState := st
+	liveState.Status = "live"
+	if cs, ok := r.State.(ConditionalStateRepo); ok {
+		swapped, serr := cs.CompareAndSwap(ctx, st, liveState)
+		if serr != nil {
+			return serr
+		}
+		if !swapped {
+			return fmt.Errorf("fabriq: finalize %s/%s aborted due to concurrent state change", tenantID, r.Projection)
+		}
+		return nil
+	}
+	return r.State.Upsert(ctx, liveState)
 }

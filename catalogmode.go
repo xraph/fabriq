@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/xraph/fabriq/adapters/falkordb"
 	"github.com/xraph/fabriq/adapters/postgres"
 	"github.com/xraph/fabriq/adapters/redis"
 	"github.com/xraph/fabriq/adapters/shard"
@@ -237,17 +236,9 @@ func openCatalogMode(ctx context.Context, reg *registry.Registry, cfg Config, op
 	// cluster, tenant-scoped by naming) — only the bookkeeping is
 	// per-tenant. Hydration and live-target resolution take routed ports,
 	// so the identical wiring serves 1 database or 10k.
-	if cfg.FalkorDB.Addr != "" {
-		fk, ferr := falkordb.Open(ctx, falkordb.Config{
-			Addr: cfg.FalkorDB.Addr, Username: cfg.FalkorDB.Username, Password: cfg.FalkorDB.Password,
-			TLSMode: cfg.FalkorDB.TLSMode, CACert: []byte(cfg.FalkorDB.CACert),
-		}, reg, ports.Relational, falkordb.WithLiveTargetResolver(liveGraphResolver(stores.state)))
-		if ferr != nil {
-			_ = stores.Close()
-			return nil, nil, ferr
-		}
-		stores.Falkor = fk
-		ports.Graph = fk
+	if err := openGraph(ctx, cfg, reg, stores, &ports); err != nil {
+		_ = stores.Close()
+		return nil, nil, err
 	}
 	if err := openSearch(ctx, cfg, reg, stores, &ports); err != nil {
 		_ = stores.Close()

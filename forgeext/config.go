@@ -187,6 +187,7 @@ func LoadConfig(cm forge.ConfigManager, prefix string) fabriq.Config {
 		cfg.ShardPins = wrap.ShardPins
 	}
 	bind("redis", &cfg.Redis)
+	bind("graph", &cfg.Graph)
 	bind("falkordb", &cfg.FalkorDB)
 	bind("elasticsearch", &cfg.Elasticsearch)
 	bind("opensearch", &cfg.OpenSearch)
@@ -227,6 +228,8 @@ func overlayStoreCredentialsFromEnv(cfg *fabriq.Config, getenv func(string) stri
 	set(&cfg.Redis.Password, "FABRIQ_REDIS_PASSWORD")
 	set(&cfg.Redis.TLSMode, "FABRIQ_REDIS_TLS_MODE")
 	set(&cfg.Redis.CACert, "FABRIQ_REDIS_CA_CERT")
+	set(&cfg.Graph.Backend, "FABRIQ_GRAPH_BACKEND")
+	set(&cfg.Graph.DSN, "FABRIQ_GRAPH_DSN")
 	set(&cfg.FalkorDB.Username, "FABRIQ_FALKORDB_USERNAME")
 	set(&cfg.FalkorDB.Password, "FABRIQ_FALKORDB_PASSWORD")
 	set(&cfg.FalkorDB.TLSMode, "FABRIQ_FALKORDB_TLS_MODE")
