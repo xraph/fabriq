@@ -70,10 +70,10 @@ func (p staticRowPolicy) AuthorizeWrite(_ context.Context, cmd command.Command) 
 	return nil
 }
 
-func setupNextPostgres(t *testing.T, reg *registry.Registry) (superDSN, appDSN string) {
+func setupNextPostgres(t *testing.T, reg *registry.Registry, start func(testing.TB) string) (superDSN, appDSN string) {
 	t.Helper()
 	ctx := context.Background()
-	superDSN = fabriqtest.StartPostgres(t)
+	superDSN = start(t)
 
 	orch, closeOrch, err := migrations.OpenOrchestrator(ctx, superDSN)
 	if err != nil {
@@ -135,6 +135,17 @@ func setupNextPostgres(t *testing.T, reg *registry.Registry) (superDSN, appDSN s
 }
 
 func TestFabriqNext_EndToEndPostgresIntegration(t *testing.T) {
+	runNextEndToEnd(t, fabriqtest.StartPostgres)
+}
+
+// TestFabriqNext_EndToEndPlainPostgres runs the same flow on a stock Postgres:
+// one database, no TimescaleDB, pgvector or PostGIS, and no other engine.
+func TestFabriqNext_EndToEndPlainPostgres(t *testing.T) {
+	runNextEndToEnd(t, fabriqtest.StartPlainPostgres)
+}
+
+func runNextEndToEnd(t *testing.T, start func(testing.TB) string) {
+	t.Helper()
 	reg := registry.New()
 	reg.MustRegister(registry.EntitySpec{
 		Name:      "next_site",
@@ -155,7 +166,7 @@ func TestFabriqNext_EndToEndPostgresIntegration(t *testing.T) {
 		t.Fatalf("validate registry: %v", err)
 	}
 
-	_, appDSN := setupNextPostgres(t, reg)
+	_, appDSN := setupNextPostgres(t, reg, start)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 

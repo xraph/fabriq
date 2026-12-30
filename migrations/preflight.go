@@ -25,7 +25,10 @@ type ExtensionReport struct {
 }
 
 // DefaultRequiredExtensions are the extensions fabriq's migrations create.
-var DefaultRequiredExtensions = []string{"timescaledb", "vector", "postgis"}
+// TimescaleDB is not one of them: only an application that makes its own series
+// tables hypertables needs it, and such a deployment should add "timescaledb"
+// to the list it checks.
+var DefaultRequiredExtensions = []string{"vector", "postgis"}
 
 // CheckExtensions reports whether each required extension can be created on
 // the server behind dsn. An extension is OK when the server ships it

@@ -48,9 +48,14 @@ import (
 // instead of a disjoint registry the adapter could never see that entity in.
 func newInsightsHarness(t *testing.T, reg *registry.Registry) (a, owner *postgres.Adapter) {
 	t.Helper()
-	ctx := context.Background()
+	return newInsightsHarnessOn(t, reg, fabriqtest.StartPostgres(t))
+}
 
-	superDSN := fabriqtest.StartPostgres(t)
+// newInsightsHarnessOn is newInsightsHarness against an already running
+// database, given its superuser DSN.
+func newInsightsHarnessOn(t *testing.T, reg *registry.Registry, superDSN string) (a, owner *postgres.Adapter) {
+	t.Helper()
+	ctx := context.Background()
 
 	if err := domain.RegisterAll(reg); err != nil {
 		t.Fatal(err)
@@ -148,10 +153,8 @@ func countAllInsightsEvents(t *testing.T, a *postgres.Adapter, tenantID string) 
 // SAME behavioral suite (insights.RunConformance) that already passes
 // against fabriqtest.NewFakeAnalytics — the drift gate for Track/Query/
 // UpsertInsightFacts semantics. It reuses newInsightsHarness (the exact
-// opener + migrate-to-head setup TestInsights_TrackDedup uses above), which
-// also runs domain.DemoDDL as a side effect — the only thing in this suite's
-// setup path that issues `CREATE EXTENSION IF NOT EXISTS timescaledb` (see
-// domain/demo.go), which TimeBucketGroups' use of time_bucket() depends on.
+// opener + migrate-to-head setup TestInsights_TrackDedup uses above).
+// TestPlainPostgres_InsightsConformance runs it again without TimescaleDB.
 //
 // The harness is built LAZILY, on the factory's FIRST invocation, using
 // RunConformance's OWN suite registry — the reg parameter the factory
@@ -178,6 +181,11 @@ func countAllInsightsEvents(t *testing.T, a *postgres.Adapter, tenantID string) 
 // each factory call, mirroring the noCloseSink + truncating-factory idiom in
 // adapters/pganalytics/conformance_integration_test.go.
 func TestPgInsights_Conformance(t *testing.T) {
+	runInsightsConformance(t, fabriqtest.StartPostgres)
+}
+
+func runInsightsConformance(t *testing.T, start func(testing.TB) string) {
+	t.Helper()
 	ctx := context.Background()
 	var owner *postgres.Adapter
 	var ia *postgres.InsightsAdapter
@@ -185,7 +193,7 @@ func TestPgInsights_Conformance(t *testing.T) {
 	insights.RunConformance(t, func(reg *registry.Registry) query.AnalyticsQuerier {
 		if ia == nil {
 			var a *postgres.Adapter
-			a, owner = newInsightsHarness(t, reg)
+			a, owner = newInsightsHarnessOn(t, reg, start(t))
 			ia = postgres.NewInsightsAdapter(a)
 		}
 		truncateInsights(t, ctx, owner)

@@ -15,8 +15,8 @@ import (
 
 // defaultSeries is the telemetry table the demo writes readings into. fabriq's
 // TSQuerier addresses a series by its physical table name; tag_readings is the
-// example-domain telemetry table (migration 0003), which runs as a plain table
-// on non-Timescale Postgres (migration 0005 converts it to a hypertable only
+// example-domain telemetry table (domain.DemoDDL), which runs as a plain table
+// on non-Timescale Postgres (domain.DemoDDL converts it to a hypertable only
 // when the timescaledb extension is present).
 const defaultSeries = "tag_readings"
 

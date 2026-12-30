@@ -93,7 +93,7 @@ working unchanged after the grove tag.
 
 The chart in `deploy/helm/fabriq` deploys the worker Deployment plus a
 schema-migration Job. **Datastores are external** — the chart bundles no
-databases. Point it at managed Postgres+Timescale, Redis, and (optionally)
+databases. Point it at managed Postgres, Redis, and (optionally)
 FalkorDB and Elasticsearch.
 
 <Steps>
@@ -291,7 +291,7 @@ Run the steps in this order, and stop at the first non-zero exit. The image's en
 
 <Steps>
 <Step>
-Check the database has what fabriq needs. Preflight wants `timescaledb`, `vector` and `postgis`, and `timescaledb` has to be in `shared_preload_libraries`. The `timescale/timescaledb-ha:pg16-all` image has all three.
+Check the database has what fabriq needs. Preflight wants `vector` and `postgis`. TimescaleDB is optional, so a managed Postgres without it passes. If your own tables are hypertables, add `--require timescaledb,vector,postgis` and preflight also checks that `timescaledb` is in `shared_preload_libraries`.
 
 ```bash
 docker run --rm --entrypoint /usr/local/bin/fabriq \
@@ -299,12 +299,12 @@ docker run --rm --entrypoint /usr/local/bin/fabriq \
   ghcr.io/xraph/fabriq:1.9.0 migrate preflight --json
 ```
 
-It exits 0 when everything is there, 4 when an extension is missing or `timescaledb` isn't preloaded, and 1 when it can't connect or query. Don't skip it. `migrate up` quietly leaves out the pgvector and PostGIS tables when those extensions are missing, and you'd find out later.
+It exits 0 when everything is there, 4 when a required extension is missing (or you required `timescaledb` and it isn't preloaded), and 1 when it can't connect or query. Don't skip it. `migrate up` quietly leaves out the pgvector and PostGIS tables when those extensions are missing, and you'd find out later.
 
 The JSON report has this shape (trimmed to one extension here):
 
 ```json
-{"ok":true,"extensions":[{"name":"timescaledb","available":true,"installed":"2.17.2","preloaded":true,"ok":true}],"problems":[]}
+{"ok":true,"extensions":[{"name":"vector","available":true,"installed":"0.8.0","preloaded":true,"ok":true}],"problems":[]}
 ```
 
 Use `--require a,b` to check a different set.

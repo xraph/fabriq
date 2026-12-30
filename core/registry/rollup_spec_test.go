@@ -31,8 +31,8 @@ func TestValidate_RejectsRollupBucketZero(t *testing.T) {
 // TestValidate_RejectsRollupBucketNotDayDivisible asserts a Rollup.Bucket
 // that does not evenly divide 24h is rejected. This is the C1-fix
 // precondition: the stitched-query boundary math (floorToGrain/ceilToGrain
-// via Go's time.Truncate, epoch-origin) only matches Postgres
-// time_bucket(grain, at)'s day-aligned grid when the grain divides a day
+// via Go's time.Truncate, epoch-origin) only matches the
+// adapter's day-aligned bucket grid when the grain divides a day
 // evenly — a grain like 5h would silently reintroduce the boundary-drop/
 // double-count bug the C1 fix closed.
 func TestValidate_RejectsRollupBucketNotDayDivisible(t *testing.T) {

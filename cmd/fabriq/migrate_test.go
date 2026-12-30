@@ -100,11 +100,11 @@ func TestMigratePreflight_ExitCodes(t *testing.T) {
 	t.Run("default and explicit require", func(t *testing.T) {
 		got := fakeExtensions(t, okRep, nil)
 		runMigrate(t, "preflight", "--dsn", "postgres://x")
-		if strings.Join(*got, ",") != "timescaledb,vector,postgis" {
+		if strings.Join(*got, ",") != "vector,postgis" {
 			t.Fatalf("default required = %v", *got)
 		}
-		runMigrate(t, "preflight", "--dsn", "postgres://x", "--require", "vector, postgis,")
-		if strings.Join(*got, ",") != "vector,postgis" {
+		runMigrate(t, "preflight", "--dsn", "postgres://x", "--require", "timescaledb, vector,")
+		if strings.Join(*got, ",") != "timescaledb,vector" {
 			t.Fatalf("explicit required = %v", *got)
 		}
 	})

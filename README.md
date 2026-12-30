@@ -12,7 +12,7 @@ Fabriq is an open-source data fabric for Go backends that keep the same data in 
 
 ## Quick start
 
-You need [Go 1.26 or later](https://go.dev/dl/) and Docker. Fabriq's migrations enable TimescaleDB, pgvector and PostGIS, so start Postgres from an image that has all three, plus Redis:
+You need [Go 1.26 or later](https://go.dev/dl/) and Docker. Fabriq's migrations enable pgvector and PostGIS, so start Postgres from an image that has both, plus Redis. This image also has TimescaleDB, which is optional:
 
 ```bash
 docker run -d --name fabriq-pg -p 5432:5432 -e POSTGRES_PASSWORD=postgres timescale/timescaledb-ha:pg16-all

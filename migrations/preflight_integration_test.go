@@ -14,7 +14,8 @@ import (
 func TestCheckExtensions_TimescaleImage(t *testing.T) {
 	dsn := fabriqtest.StartPostgres(t)
 
-	rep, err := migrations.CheckExtensions(context.Background(), dsn, migrations.DefaultRequiredExtensions)
+	rep, err := migrations.CheckExtensions(context.Background(), dsn,
+		append([]string{"timescaledb"}, migrations.DefaultRequiredExtensions...))
 	if err != nil {
 		t.Fatalf("CheckExtensions: %v", err)
 	}
@@ -38,6 +39,19 @@ func TestCheckExtensions_TimescaleImage(t *testing.T) {
 	}
 	if len(rep.Problems) != 0 {
 		t.Fatalf("problems = %v, want none", rep.Problems)
+	}
+}
+
+// A host without TimescaleDB must not fail the default check because of it.
+func TestCheckExtensions_DefaultsIgnoreTimescale(t *testing.T) {
+	dsn := fabriqtest.StartPlainPostgres(t)
+
+	rep, err := migrations.CheckExtensions(context.Background(), dsn, migrations.DefaultRequiredExtensions)
+	if err != nil {
+		t.Fatalf("CheckExtensions: %v", err)
+	}
+	if got := strings.Join(rep.Problems, "; "); got != "vector: not available; postgis: not available" {
+		t.Fatalf("problems = %q", got)
 	}
 }
 

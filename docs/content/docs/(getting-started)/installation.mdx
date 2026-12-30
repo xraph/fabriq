@@ -9,10 +9,11 @@ Fabriq is both a Go library you import (`github.com/xraph/fabriq`) and a single 
 
 - Go 1.26 or newer. The module declares `go 1.26.0` in `go.mod`.
 - PostgreSQL, the source of truth. The command store, the relational, time-series, vector and spatial ports, and projection bookkeeping all live here, so Postgres is the one store Fabriq can't run without.
-  - The TimescaleDB extension for hypertable telemetry (the `TSQuerier` bulk-write path).
   - The pgvector extension for the embedding port (`VectorQuerier`, HNSW similarity search).
   - The PostGIS extension for the spatial port.
-  - The migrations check `pg_available_extensions` and skip an extension the server doesn't have, so a plain Postgres still serves commands, relational reads, projections and subscriptions. Only the matching planes need the extensions. The `timescale/timescaledb-ha:pg16-all` image has all three.
+  - TimescaleDB is optional. `TSQuerier` reads and writes a plain table just as well, and you only want the extension when you make your own series tables hypertables for compression at volume. Its `timescaledb_toolkit` companion is needed for one thing: `count_distinct` and `percentile` measures in a [materialized rollup](/docs/analytics).
+  - The migrations check `pg_available_extensions` and skip an extension the server doesn't have, so a plain Postgres still serves commands, relational reads, projections and subscriptions. Only the matching planes need the extensions. The `timescale/timescaledb-ha:pg16-all` image has all of them.
+  - Time-bucketed analytics queries need Postgres 14 or newer, and materialized rollups need 15. If you're on Postgres 13 with TimescaleDB, upgrade Postgres before you upgrade Fabriq: those queries used to work there and now fail with a `schema_mismatch` error.
 - Redis, for live subscriptions and for running projections. The outbox relay publishes change channels to Redis Streams and the subscription hub tails them. Without Redis, commands and relational reads still work, but `Subscribe` and the graph and search projections don't.
 
 Optional, enabled per data plane:

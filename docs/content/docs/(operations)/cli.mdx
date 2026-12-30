@@ -105,11 +105,12 @@ Roll back the most recent migration.
 </Tab>
 <Tab value="preflight">
 ```bash
-fabriq migrate preflight [--json] [--require timescaledb,vector,postgis]
+fabriq migrate preflight [--json] [--require vector,postgis]
 ```
 Check that the database has the extensions fabriq needs, using a privileged DSN.
-The default required set is `timescaledb`, `vector` and `postgis`, and
-`timescaledb` must be in `shared_preload_libraries`. Without `--json` it prints
+The default required set is `vector` and `postgis`. If your own tables are
+hypertables, pass `--require timescaledb,vector,postgis` and preflight also
+checks that `timescaledb` is in `shared_preload_libraries`. Without `--json` it prints
 one line per extension and a `problem:` line for each failure. With `--json` it
 prints a report on stdout:
 
@@ -117,8 +118,8 @@ prints a report on stdout:
 {"ok":false,"extensions":[{"name":"vector","available":false,"installed":"","preloaded":true,"ok":false}],"problems":["vector: not available"]}
 ```
 
-Exit 0 means every required extension is usable, 4 means one is missing or
-`timescaledb` isn't preloaded, and 1 means the check couldn't connect or query.
+Exit 0 means every required extension is usable, 4 means one is missing (or
+you required `timescaledb` and it isn't preloaded), and 1 means the check couldn't connect or query.
 Run it before `migrate up`, which skips the pgvector and PostGIS tables without
 a word when those extensions are absent.
 </Tab>

@@ -2,7 +2,7 @@
 #
 # Deploys the fabriq-worker (relay, projection consumers, reconciler,
 # document materializer) and a Helm-hook schema migration Job. Datastores
-# are EXTERNAL: point the chart at managed Postgres+Timescale, Redis, and
+# are EXTERNAL: point the chart at managed Postgres, Redis, and
 # (optionally) FalkorDB + Elasticsearch. The chart bundles no databases.
 
 image:
@@ -27,7 +27,7 @@ projections:
   search: false
 
 # --- Datastore connections --------------------------------------------
-# Datastores are EXTERNAL (managed Postgres+Timescale, Redis, FalkorDB,
+# Datastores are EXTERNAL (managed Postgres, Redis, FalkorDB,
 # Elasticsearch). Each block accepts a managed-secret reference OR inline
 # values; nothing here bundles a database. Only the Postgres DSN is
 # sensitive (it carries credentials); the other addresses are host:port.

@@ -319,6 +319,35 @@ func buildInsightsOrder(orderBy string, allowed map[string]bool) (string, error)
 	return strings.Join(out, ", "), nil
 }
 
+// bucketAnchor is Monday 2000-01-03 00:00 UTC, a boundary of every insights
+// time bucket whatever its width. It is TimescaleDB time_bucket's default
+// origin, kept because rollup tables written before the switch to date_bin hold
+// bucket_start values on that grid. Moving it would misalign stored rollups
+// with live results.
+var bucketAnchor = time.Date(2000, 1, 3, 0, 0, 0, 0, time.UTC)
+
+// bucketExpr renders the SQL that floors col to its time bucket. widthArg is
+// the bound-parameter placeholder for the bucket width as an interval, and
+// width is that same width. It uses Postgres's own date_bin (14+), so insights
+// needs no TimescaleDB.
+func bucketExpr(widthArg, col string, width time.Duration) string {
+	return fmt.Sprintf("date_bin(%s::interval, %s, to_timestamp(%d))", widthArg, col, bucketOriginUnix(width))
+}
+
+// bucketOriginUnix returns bucketAnchor moved back by whole widths to the last
+// boundary at or before Go's zero time, in Unix seconds. The grid is the same,
+// but no event precedes the origin: before 14.12, 15.7 and 16.3, date_bin drops
+// an instant one bucket too far when it precedes the origin and sits exactly on
+// a boundary.
+func bucketOriginUnix(width time.Duration) int64 {
+	anchor, first := bucketAnchor.Unix(), time.Time{}.Unix()
+	w := int64(width / time.Second)
+	if w <= 0 {
+		return anchor // Postgres rejects the width itself
+	}
+	return anchor - (anchor-first+w-1)/w*w
+}
+
 // buildInsightsSQL builds the cube aggregation SQL and its positional args
 // for one AnalyticsQuery scoped to tenant tid, against the source resolved by
 // insights.ResolveSource. $1 = tenant_id, $2 = d.KeyValue (the event name or
@@ -372,9 +401,9 @@ func buildInsightsSQL(q query.AnalyticsQuery, tid string, d insights.Descriptor)
 		allowedOrder[dim] = true
 	}
 	if bucket > 0 {
-		// time_bucket takes an interval; bind the duration as a "N seconds"
+		// The bucket width is an interval; bind the duration as a "N seconds"
 		// literal rather than interpolating it.
-		selects = append(selects, fmt.Sprintf(`time_bucket($%d::interval, at) AS bucket`, argN))
+		selects = append(selects, bucketExpr(fmt.Sprintf("$%d", argN), "at", bucket)+" AS bucket")
 		groups = append(groups, "bucket")
 		args = append(args, fmt.Sprintf("%d seconds", int64(bucket/time.Second)))
 		argN++

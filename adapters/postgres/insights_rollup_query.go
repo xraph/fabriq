@@ -72,11 +72,10 @@ import (
 // floorToGrain rounds t DOWN to the nearest multiple of g. Pure, no I/O.
 //
 // Uses time.Time.Truncate, which aligns to Go's zero-time origin (an
-// absolute, epoch-independent instant) — this matches Postgres/TimescaleDB's
-// time_bucket(interval, ts) alignment for any grain that evenly divides a
-// calendar day (minute, hour, or day itself): TimescaleDB's default
-// time_bucket origin (2000-01-03, a Monday, chosen to align weekly buckets)
-// is itself exactly midnight-aligned, and the gap between that origin and
+// absolute, epoch-independent instant) — this matches bucketExpr's alignment
+// for any grain that evenly divides a calendar day (minute, hour, or day
+// itself): bucketAnchor (2000-01-03, a Monday, chosen to align weekly
+// buckets) is itself exactly midnight-aligned, and the gap between that origin and
 // Go's zero time is a whole number of days — so truncating to a sub-day
 // grain lands on the identical boundary either way. It would NOT hold for a
 // weekly (or coarser, non-day-multiple) grain, but rollupCompatible's
@@ -116,9 +115,8 @@ func ceilToGrain(t time.Time, g time.Duration) time.Time {
 //     rollup stored at, say, 1h grain can serve a query bucketed at 1h, 2h,
 //     6h, 24h (all cleanly re-bucketable from hourly partials, because every
 //     coarser boundary that is a whole multiple of the rollup grain is also
-//     one of the rollup's own bucket boundaries — time_bucket in Postgres
-//     aligns to the epoch, so this holds for ANY clean multiple, not just
-//     calendar-aligned ones) but NOT a query bucketed FINER than the rollup
+//     one of the rollup's own bucket boundaries — both share bucketAnchor, so
+//     this holds for ANY clean multiple, not just calendar-aligned ones) but NOT a query bucketed FINER than the rollup
 //     grain (the rollup has already discarded sub-bucket resolution) and
 //     NOT a bucket that is not a clean multiple (its boundaries would not
 //     line up with the rollup's own bucket_start values).
@@ -313,7 +311,7 @@ func mapCondToRollupDim(c query.Cond, argN *int, allowed map[string]bool) (frag 
 //	  WHERE tenant_id = $1 AND bucket_start >= $from AND bucket_start < $sealedHi
 //	    [AND <dim filters, plain TEXT columns>]
 //	), live AS (
-//	  SELECT time_bucket($grain::interval, at) AS bucket_start, scope_id,
+//	  SELECT date_bin($grain::interval, at, <origin>) AS bucket_start, scope_id,
 //	         <props->>dim AS dim...>,
 //	         count(*)::numeric AS <cnt>, sum((props->>f)::numeric) AS <sum>,
 //	         min((props->>f)::numeric) AS <min>, max((props->>f)::numeric) AS <max>,
@@ -323,7 +321,7 @@ func mapCondToRollupDim(c query.Cond, argN *int, allowed map[string]bool) (frag 
 //	    [AND <dim filters, JSONB accessor>]
 //	  GROUP BY bucket_start, scope_id, <dim aliases...>
 //	), parts AS (SELECT * FROM sealed UNION ALL SELECT * FROM live)
-//	SELECT time_bucket($reqGrain::interval, bucket_start) AS bucket, <requested dims...>,
+//	SELECT date_bin($reqGrain::interval, bucket_start, <origin>) AS bucket, <requested dims...>,
 //	       sum(<cnt>) AS <alias>, sum(<sum>) AS <alias>, min(<min>) AS <alias>, max(<max>) AS <alias>,
 //	       (sum(<avg>__sum) / NULLIF(sum(<avg>__count), 0)) AS <alias>
 //	FROM parts
@@ -456,7 +454,7 @@ func (a *Adapter) buildStitchedRollupSQL(q query.AnalyticsQuery, tid string, m *
 	args = append(args, fmt.Sprintf("%d seconds", int64(m.Rollup.Bucket/time.Second)))
 	argN++
 
-	liveSelect := []string{fmt.Sprintf("time_bucket(%s::interval, at) AS bucket_start", grainArg), "scope_id"}
+	liveSelect := []string{bucketExpr(grainArg, "at", m.Rollup.Bucket) + " AS bucket_start", "scope_id"}
 	liveGroups := []string{"bucket_start", "scope_id"}
 	for _, d := range rollupDims {
 		acc, aerr := propAccessor("props", d)
@@ -573,7 +571,7 @@ func (a *Adapter) buildStitchedRollupSQL(q query.AnalyticsQuery, tid string, m *
 	allowedOrder := map[string]bool{"bucket": true}
 	aliasExpr := map[string]string{}
 
-	finalSelect := []string{fmt.Sprintf("time_bucket($%d::interval, bucket_start) AS bucket", argN)}
+	finalSelect := []string{bucketExpr(fmt.Sprintf("$%d", argN), "bucket_start", bucket) + " AS bucket"}
 	args = append(args, fmt.Sprintf("%d seconds", int64(bucket/time.Second)))
 	argN++
 	finalGroups := []string{"bucket"}

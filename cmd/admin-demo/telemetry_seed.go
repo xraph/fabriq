@@ -12,10 +12,9 @@ import (
 )
 
 // telemetrySeries is the physical telemetry table the demo writes readings into.
-// It is the example-domain tag_readings table (migration 0003), addressed by the
-// TSQuerier by its table name. On the plain-Postgres demo stack it stays a plain
-// table (the timescaledb hypertable conversion in migration 0005 skips quietly),
-// so BulkWrite/Range work without the extension.
+// It is the example-domain tag_readings table, addressed by the TSQuerier by its
+// table name. domain.DemoDDL creates it; this program doesn't. BulkWrite/Range
+// work whether it is a plain table or a hypertable.
 const telemetrySeries = "tag_readings"
 
 // telemetryWindow is how far back the seeded readings stretch from now, and

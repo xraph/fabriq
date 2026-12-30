@@ -35,9 +35,10 @@ without a default in one step.
 
 ## What lives in this stream
 
-Everything Postgres-side, in one ordered group: tables, indexes, **RLS
-policies** (0004), **Timescale** hypertable + compression (0005),
-**pgvector** extension/table/HNSW index (0006), CRDT plane tables (0007).
+Everything Postgres-side, in one ordered group: tables, indexes and
+their **RLS policies**, the **pgvector** extension/table/HNSW index (0006),
+CRDT plane tables (0007). 0003 to 0005 are no-ops that hold their place in the
+chain: the demo tables they used to create moved to `domain.DemoDDL()`.
 Grove migration executors run statements outside explicit transactions
 (autocommit), so `CREATE INDEX CONCURRENTLY` is usable in this stream when
 a large-table index lands.
@@ -51,8 +52,9 @@ Notes:
 - `fabriq_outbox`, `fabriq_projection_*` have no RLS by design: they are
   worker-plane tables read across tenants by the relay/consumers and are
   unreachable through the application ports.
-- Timescale/pgvector migrations skip quietly when the extension is
-  unavailable, so plain-Postgres dev environments still migrate.
+- The pgvector and PostGIS migrations skip quietly when the extension is
+  unavailable, so a plain Postgres still migrates. Nothing in the chain needs
+  TimescaleDB.
 
 ## Embedding in a host app (twinos)
 

@@ -73,8 +73,9 @@ type AnalyticsQuery struct {
 	// Dimensions are group-by keys: a top-level prop key (events) or a fact
 	// column. Empty means a single grand-total row.
 	Dimensions []string `json:"dimensions,omitempty"`
-	// TimeBucket, when > 0, groups by time_bucket(TimeBucket, at) and adds a
-	// "bucket" column to the output.
+	// TimeBucket, when > 0, groups rows into buckets of this width and adds a
+	// "bucket" column to the output. The Postgres adapter aligns buckets to
+	// Monday 2000-01-03 00:00 UTC.
 	TimeBucket time.Duration `json:"timeBucket,omitempty"`
 	// Filter narrows rows before aggregation, reusing the relational Where
 	// vocabulary (Eq/In/Gt/Or/…). Columns are validated against known

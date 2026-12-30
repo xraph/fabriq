@@ -3,8 +3,8 @@
 This chart deploys the fabriq worker: the outbox relay, the graph and search
 projection consumers, the reconciler and the CRDT document materializer. It
 also renders a schema-migration hook that runs under an advisory lock. The
-datastores are external. You point the chart at managed Postgres with
-Timescale, Redis, and optionally FalkorDB and Elasticsearch. It bundles no
+datastores are external. You point the chart at managed Postgres,
+Redis, and optionally FalkorDB and Elasticsearch. It bundles no
 databases.
 
 The worker is `fabriq serve`, one binary that also provides the operator

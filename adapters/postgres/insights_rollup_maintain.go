@@ -275,8 +275,9 @@ func buildRollupRangeSQL(m *registry.MetricSpec, tid, grain string, from, to tim
 	}
 
 	insertCols := []string{"tenant_id", "scope_id", "bucket_start"}
-	selects := []string{"$1", "scope_id", "time_bucket($2::interval, at)"}
-	groups := []string{"scope_id", "time_bucket($2::interval, at)"}
+	bucket := bucketExpr("$2", "at", m.Rollup.Bucket)
+	selects := []string{"$1", "scope_id", bucket}
+	groups := []string{"scope_id", bucket}
 	conflictCols := []string{"tenant_id", "scope_id", "bucket_start"}
 
 	for _, dim := range m.Dimensions {

@@ -18,15 +18,20 @@ import (
 // TimescaleDB and pgvector, matching the production datastore contract.
 const (
 	PostgresImage = "timescale/timescaledb-ha:pg16-all"
-	// PostgresPlainImage is the vanilla upstream Postgres image used for the
-	// primary+standby replication harness (StartPrimaryStandby). It backs the
+	// PostgresPlainImage is the vanilla upstream Postgres image used by
+	// StartPlainPostgres and for the primary+standby replication harness
+	// (StartPrimaryStandby). It backs the
 	// catalog control database — a single plain table with no pgvector/timescale
 	// needs — and, unlike timescaledb-ha, has no HA entrypoint that fights
 	// pg_basebackup-based standby setup.
 	PostgresPlainImage = "postgres:16-alpine"
-	RedisImage         = "redis:7-alpine"
-	FalkorDBImage      = "falkordb/falkordb:v4.2.2" // pinned: multi-label + SET n:Label
-	ElasticsearchImage = "elasticsearch:9.4.1"
+	// PostgresOldMinorImage is a stock Postgres from before 16.3, whose date_bin
+	// drops an instant one bucket too far when it precedes the origin and sits
+	// exactly on a bucket boundary. Pinned so that bug stays covered.
+	PostgresOldMinorImage = "postgres:16.2-alpine"
+	RedisImage            = "redis:7-alpine"
+	FalkorDBImage         = "falkordb/falkordb:v4.2.2" // pinned: multi-label + SET n:Label
+	ElasticsearchImage    = "elasticsearch:9.4.1"
 	// ClickHouseImage pins a server new enough that lightweight DELETE is GA and
 	// enabled by default (>= 23.3).
 	ClickHouseImage = "clickhouse/clickhouse-server:24.3"
@@ -36,9 +41,28 @@ const (
 // returns its DSN. The container terminates with the test.
 func StartPostgres(t testing.TB) string {
 	t.Helper()
+	return startPostgres(t, PostgresImage)
+}
+
+// StartPlainPostgres launches a stock Postgres with none of TimescaleDB,
+// pgvector or PostGIS and returns its DSN. Use it to prove a feature works on
+// a managed Postgres that lacks them. The container terminates with the test.
+func StartPlainPostgres(t testing.TB) string {
+	t.Helper()
+	return startPostgres(t, PostgresPlainImage)
+}
+
+// StartOldMinorPostgres is StartPlainPostgres on PostgresOldMinorImage.
+func StartOldMinorPostgres(t testing.TB) string {
+	t.Helper()
+	return startPostgres(t, PostgresOldMinorImage)
+}
+
+func startPostgres(t testing.TB, image string) string {
+	t.Helper()
 	ctx := context.Background()
 
-	pg, err := tcpostgres.Run(ctx, PostgresImage,
+	pg, err := tcpostgres.Run(ctx, image,
 		tcpostgres.WithDatabase("fabriq"),
 		tcpostgres.WithUsername("fabriq"),
 		tcpostgres.WithPassword("fabriq"),

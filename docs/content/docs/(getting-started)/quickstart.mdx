@@ -7,7 +7,7 @@ This is the shortest end-to-end path through Fabriq. You declare one entity, cre
 
 ## Start Postgres and Redis
 
-Fabriq's migrations enable TimescaleDB, pgvector and PostGIS, so use an image that has all three:
+Fabriq's migrations enable pgvector and PostGIS, so use an image that has both. This one also has TimescaleDB, which is optional:
 
 ```bash
 docker run -d --name fabriq-pg -p 5432:5432 -e POSTGRES_PASSWORD=postgres timescale/timescaledb-ha:pg16-all

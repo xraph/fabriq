@@ -320,7 +320,7 @@ type RollupSpec struct {
 	// Bucket is the rollup grain (e.g. time.Hour). Required, must be > 0,
 	// and must evenly divide 24h (Validate rejects anything else) — the
 	// stitched-query boundary math truncates on Go's zero-time origin and
-	// only lines up with Postgres time_bucket's day-aligned grid when the
+	// only lines up with the adapter's day-aligned bucket grid when the
 	// grain divides a day evenly.
 	Bucket time.Duration
 

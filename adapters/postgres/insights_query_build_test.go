@@ -60,8 +60,34 @@ func TestBuildInsightsSQL_TimeBucket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(sql, "time_bucket(") || !strings.Contains(sql, `AS bucket`) {
-		t.Fatalf("expected time_bucket in:\n%s", sql)
+	want := `date_bin($3::interval, at, to_timestamp(-62135596800)) AS bucket`
+	if !strings.Contains(sql, want) {
+		t.Fatalf("expected %s in:\n%s", want, sql)
+	}
+	if strings.Contains(sql, "time_bucket(") {
+		t.Fatalf("time_bucket needs TimescaleDB:\n%s", sql)
+	}
+}
+
+func TestBucketOriginUnix(t *testing.T) {
+	anchor, zero := bucketAnchor.Unix(), time.Time{}.Unix()
+	for _, width := range []time.Duration{
+		time.Second, 7 * time.Second, 90 * time.Minute, time.Hour, 25 * time.Hour,
+		7 * 24 * time.Hour, 365 * 24 * time.Hour, 1<<63 - 1,
+	} {
+		w := int64(width / time.Second)
+		got := bucketOriginUnix(width)
+		if (anchor-got)%w != 0 {
+			t.Errorf("%s: origin %d is off the anchor's grid", width, got)
+		}
+		if got > zero || zero-got >= w {
+			t.Errorf("%s: origin %d is not the last boundary at or before the zero time", width, got)
+		}
+	}
+	for _, width := range []time.Duration{0, -time.Hour, time.Millisecond} {
+		if got := bucketOriginUnix(width); got != anchor {
+			t.Errorf("%s: origin = %d, want the anchor", width, got)
+		}
 	}
 }
 

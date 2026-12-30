@@ -80,9 +80,9 @@ One ordered group holds everything Postgres-side. By migration:
 | --- | --- |
 | `0001` | `fabriq_outbox` — transactional outbox + unpublished partial index. |
 | `0002` | `fabriq_projection_state` — per-tenant projection pointers. |
-| `0003` | Domain tables (`sites`, `assets`, `tags`) + `tag_readings`. |
-| `0004` | RLS policies on the tenant-data tables. |
-| `0005` | Timescale hypertable + compression on `tag_readings`. |
+| `0003` | Nothing. The demo tables moved to `domain.DemoDDL()`. |
+| `0004` | Nothing. The demo tables' RLS policies moved with them. |
+| `0005` | Nothing. The demo hypertable moved with them. |
 | `0006` | pgvector extension, `fabriq_embeddings` table, HNSW cosine index. |
 | `0007` | CRDT plane: `fabriq_crdt_updates` log + `fabriq_crdt_snapshots`. |
 | `0008` | Document registry `fabriq_crdt_docs` + the `pages` demo entity. |
@@ -113,10 +113,11 @@ large-table index lands.
 
 ### Extensions skip quietly
 
-The Timescale (`0005`) and pgvector (`0006`) migrations check
+The pgvector (`0006`) and PostGIS (`0011`) migrations check
 `extensionAvailable` first and return without error when the extension is
-absent. Plain-Postgres dev environments still migrate cleanly — the TSQuerier
-then runs on a plain table, and the vector port is simply unavailable.
+absent. A plain Postgres still migrates cleanly, you just won't have the vector
+or spatial port. No fabriq migration needs TimescaleDB: the TSQuerier runs on a
+plain table, and on a hypertable if you made one.
 
 ## Embedding in a host app
 
