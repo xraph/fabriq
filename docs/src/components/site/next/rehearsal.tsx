@@ -29,7 +29,7 @@ export function Rehearsal({ copy }: { copy: typeof rehearsal }) {
         <CodeBlock style={{ minHeight: 158 }}>{change.code}</CodeBlock>
       </div>
       <div className="pane pane-effects">
-        <h3>{copy.heading}</h3>
+        <h2>{copy.heading}</h2>
         <div>
           <Facts facts={change.effects} />
         </div>

@@ -43,6 +43,7 @@ export const productPages: Action[] = [
 export const site = {
   name: "Fabriq",
   menu: "Menu",
+  skip: "Skip to content",
   github: "GitHub",
   start: { label: "Get started", href: "#start" },
   readDocs: { label: "Read the docs", href: links.docs },

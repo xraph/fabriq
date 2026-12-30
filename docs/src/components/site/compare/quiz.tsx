@@ -50,7 +50,7 @@ export function Quiz({ copy }: { copy: Copy }) {
         </div>
       ))}
       <div className="pane pane-deep pane-result" role="status">
-        <h3>{copy.suggestion}</h3>
+        <h2>{copy.suggestion}</h2>
         <p className="suggestion">{result.title}</p>
         <p className="muted">{result.text}</p>
       </div>

@@ -3,7 +3,7 @@ import { type Comparison, no, partly, yes } from "@/components/site/comparison";
 import { type PageFrame, site } from "./site";
 
 const text =
-  "Search, graph, vectors, events and live screens, all on the database you already back up. There's no Redis to run and no cluster to look after.";
+  "Search, graph, vectors, events and live queries, all on the database you already back up. There's no Redis to run and no cluster to look after.";
 
 export const frame: PageFrame = {
   meta: { title: "Fabriq on Postgres", description: text },
@@ -124,7 +124,7 @@ export const laptop = {
     },
     {
       names: ["fabriq_pg_streams"],
-      title: "Events and live screens",
+      title: "Events and live queries",
       text: "An ordinary table. LISTEN and NOTIFY wake the workers, so nobody waits for the next poll.",
     },
   ],
@@ -200,6 +200,15 @@ export const limits: { title: string; table: Comparison } = {
             "Read-only, with one link per MATCH and up to 16 hops. No counting, IN, NOT or CONTAINS",
           ),
           yes("Everything FalkorDB supports, including counting and grouping"),
+        ],
+      },
+      {
+        question: "Live queries",
+        cells: [
+          partly(
+            "Inside your Go service. The gateway that serves browsers and Python needs Redis",
+          ),
+          yes("In Go, and through the gateway to browsers and Python"),
         ],
       },
       {

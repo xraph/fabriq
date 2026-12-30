@@ -268,7 +268,7 @@ export function LiveQueryDemo({ copy }: { copy: Copy }) {
         </Button>
       </div>
       <div className="activity activity-ruled">
-        <h3>{copy.sent}</h3>
+        <h2>{copy.sent}</h2>
         {/* quiet while the demo plays by itself, so it doesn't talk over a screen reader */}
         <ul aria-live={byHand ? "polite" : "off"}>
           {notes.map((note) => (

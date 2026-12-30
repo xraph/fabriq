@@ -121,7 +121,7 @@ fabriq serve`,
       refused: true,
       result:
         "fabriq: the serving role bypasses row-level security (superuser or BYPASSRLS), so tenants would not be isolated; connect as a NOSUPERUSER NOBYPASSRLS role (fabriq migrate app-role) or set FABRIQ_ALLOW_RLS_BYPASS=true for local development",
-      why: "Superusers ignore row-level security, so the server won't start as one while the admin API is on. With the admin API off, nobody checks on shared or sharded tables, so turn the check on yourself with forgeext.WithRequireRLS.",
+      why: "Superusers ignore row-level security, so the server won't start as one while the admin API is on. With it off, shared and sharded tables aren't checked until you add forgeext.WithRequireRLS. With a schema or database per customer, a superuser is refused either way, but a BYPASSRLS role isn't.",
     },
   ],
 };

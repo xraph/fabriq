@@ -1,6 +1,8 @@
 import { RootProvider } from "fumadocs-ui/provider/next";
 import "./global.css";
+import type { Metadata } from "next";
 import { Geist, IBM_Plex_Mono } from "next/font/google";
+import { siteUrl } from "@/lib/shared";
 
 const geist = Geist({
   subsets: ["latin"],
@@ -12,6 +14,8 @@ const plexMono = IBM_Plex_Mono({
   subsets: ["latin"],
   variable: "--font-plex-mono",
 });
+
+export const metadata: Metadata = { metadataBase: new URL(siteUrl) };
 
 export default function Layout({ children }: LayoutProps<"/">) {
   return (

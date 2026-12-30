@@ -55,7 +55,9 @@ type EntryState = { journeyVisited?: boolean } | null;
 const chapterVisited = () =>
   Boolean((window.history.state as EntryState)?.journeyVisited);
 
-function markVisited(hash?: string) {
+function markVisited(hash = window.location.hash) {
+  /* browsers limit how often a page may write to its history */
+  if (chapterVisited() && hash === window.location.hash) return;
   window.history.replaceState(
     { ...window.history.state, journeyVisited: true },
     "",
@@ -152,6 +154,8 @@ function startJourney(parts: Parts) {
     /* the cloth has stopped drawing itself, but it still has to follow */
     if (!isPlaying()) cloth?.redraw();
     frame = shown === target ? 0 : requestAnimationFrame(glide);
+    /* another chapter has slid under the reader's eye since the last scroll */
+    if (!frame && held === null) track();
   };
 
   /** Works out which layout applies, and prepares the pinned one. */
@@ -242,13 +246,17 @@ function startJourney(parts: Parts) {
         goTo(progress ?? STOPS[chapter], "instant");
         return;
       }
-    } else if (progress !== null) {
-      chapters[Math.round(travelled(progress))].scrollIntoView({
-        behavior: "instant",
-      });
-      return;
     }
-    const kept = around.find(({ element }) => element.isConnected);
+    const kept = around.find(
+      ({ element }) => element.getClientRects().length > 0,
+    );
+    if (!pinned && progress !== null) {
+      const chapter = chapters[Math.round(travelled(progress))];
+      if (!kept || !chapter.contains(kept.element)) {
+        chapter.scrollIntoView({ behavior: "instant" });
+        return;
+      }
+    }
     if (!kept) return;
     const { top, height } = kept.element.getBoundingClientRect();
     const eye = Math.min(y, window.innerHeight * 0.9);
