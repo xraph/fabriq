@@ -487,7 +487,7 @@ func (c Config) Validate() error {
 	if c.Projections.Graph {
 		switch c.Graph.Backend {
 		case "", "falkordb":
-			if c.FalkorDB.Addr == "" && !(c.Graph.Backend == "" && c.Postgres.NativeFallback) {
+			if c.FalkorDB.Addr == "" && (c.Graph.Backend != "" || !c.Postgres.NativeFallback) {
 				return fmt.Errorf("fabriq: config: projections.graph enabled but falkordb.addr is empty")
 			}
 		case "postgres", "memory":

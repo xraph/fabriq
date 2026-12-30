@@ -172,6 +172,7 @@ func seedWorld(t *testing.T, ctx context.Context, w *fabriqtest.World, fab query
 	must(w.Vector.Upsert(ctx, "asset", "a3", []float32{0.8, 0.2}, map[string]any{"site_id": "s1"}))
 
 	w.Graph.Cann("MATCH (n:Asset {id: $id})-[:LOCATED_AT]->(m:Site) RETURN m.id", []string{"s1", "s2"})
+	w.Graph.Cann("MATCH (n:Asset)-[:LOCATED_AT]->(m:Site) WHERE n.id IN $ids RETURN m.id", []string{"s1", "s2"})
 	w.Graph.Cann("MATCH (n:Site {id: $id})<-[:LOCATED_AT]-(m:Asset) RETURN m.id", []string{"a1", "a2"})
 	w.Graph.Cann("MATCH (n:Asset)-[:LOCATED_AT]->(m:Site) RETURN m.id", []string{"s1", "s2"})
 }

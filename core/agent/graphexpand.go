@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"regexp"
-	"sort"
 
 	"github.com/xraph/fabriq/core/registry"
 	"github.com/xraph/fabriq/core/tenant"
@@ -218,8 +217,6 @@ func (t *Toolkit) graphChannelDetailed(ctx context.Context, seeds []scoredRef, r
 	}
 
 	scores := map[ref]float64{}
-	order := map[ref]int{}
-	nextOrder := 0
 	if explain {
 		prov = map[ref][]GraphProvenance{}
 	}
@@ -228,10 +225,6 @@ func (t *Toolkit) graphChannelDetailed(ctx context.Context, seeds []scoredRef, r
 		w := hubPenaltyWeight(g.weight, len(ids))
 		for _, id := range ids {
 			nr := ref{Entity: entity, ID: id}
-			if _, seen := order[nr]; !seen {
-				order[nr] = nextOrder
-				nextOrder++
-			}
 			if explain {
 				for _, seed := range groupSeeds[g.entity] {
 					prov[nr] = append(prov[nr], GraphProvenance{
@@ -370,18 +363,5 @@ func (t *Toolkit) graphChannelDetailed(ctx context.Context, seeds []scoredRef, r
 		}
 	}
 
-	if len(scores) == 0 {
-		return nil, prov, warnings, nil
-	}
-	refs = make([]ref, 0, len(scores))
-	for r := range scores {
-		refs = append(refs, r)
-	}
-	sort.SliceStable(refs, func(i, j int) bool {
-		if scores[refs[i]] != scores[refs[j]] {
-			return scores[refs[i]] > scores[refs[j]]
-		}
-		return order[refs[i]] < order[refs[j]]
-	})
-	return refs, prov, warnings, nil
+	return rankGraphRefs(scores), prov, warnings, nil
 }
