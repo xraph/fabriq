@@ -13,6 +13,7 @@ import (
 	"github.com/xraph/fabriq/core/fabriqerr"
 	"github.com/xraph/fabriq/core/projection"
 	"github.com/xraph/fabriq/core/query"
+	"github.com/xraph/fabriq/core/registry"
 	"github.com/xraph/fabriq/fabriqtest"
 )
 
@@ -259,10 +260,112 @@ func TestContainsMutatingClause(t *testing.T) {
 			t.Errorf("containsMutatingClause(%q) = false, want true", cy)
 		}
 	}
-	readonly := []string{"MATCH (n) RETURN n", "MATCH (n)-[r]-(m) RETURN m.id LIMIT 5", "RETURN 1"}
+	readonly := []string{
+		"MATCH (n) RETURN n",
+		"MATCH (n)-[r]-(m) RETURN m.id LIMIT 5",
+		"RETURN 1",
+		"MATCH (a:Asset) WHERE a.note = 'CREATE' RETURN a.created_at SKIP 5",
+		"MATCH (a:Asset) RETURN a.offset_ms AS offset_val",
+	}
 	for _, cy := range readonly {
 		if containsMutatingClause(cy) {
 			t.Errorf("containsMutatingClause(%q) = true, want false", cy)
 		}
+	}
+	bypasses := []string{
+		"CALL db.labels()",
+		"MATCH (n) /* trick */ SET n.x = 1",
+		"MATCH (n) RETURN n; CREATE (m:X)",
+	}
+	for _, cy := range bypasses {
+		if !containsMutatingClause(cy) {
+			t.Errorf("containsMutatingClause(%q) = false, want true", cy)
+		}
+	}
+}
+
+type recordingRowsGraph struct {
+	query.GraphQuerier
+	lastQueries []string
+	respond     func(cypher string) ([]string, [][]any)
+}
+
+func (g *recordingRowsGraph) Query(_ context.Context, cypher string, _ map[string]any, into any) error {
+	g.lastQueries = append(g.lastQueries, cypher)
+	cols, rows := g.respond(cypher)
+	return query.ScanGraphRows(cols, rows, into)
+}
+
+type recordingGraphFabric struct {
+	query.Fabric
+	g *recordingRowsGraph
+}
+
+func (f recordingGraphFabric) Graph() query.GraphQuerier { return f.g }
+
+func TestGraphNeighbors_RegistryDrivenLabelPropsAndEdgeProps(t *testing.T) {
+	reg := registry.New()
+	reg.MustRegister(registry.EntitySpec{
+		Name:      "asset",
+		Kind:      registry.KindAggregate,
+		GraphNode: "Asset",
+		Schema: &registry.DynamicSchema{
+			Table: "admin_assets",
+			Columns: []registry.DynamicColumn{
+				{Name: "title", Type: registry.ColText},
+				{Name: "zone", Type: registry.ColText},
+			},
+		},
+		GraphProps: []string{"title", "zone"},
+	})
+	if err := reg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	world := fabriqtest.NewWorld(reg)
+	e := fakeBackedAdminExt(t, world)
+	e.reg = reg
+	rg := &recordingRowsGraph{
+		GraphQuerier: world.Graph,
+		respond: func(cypher string) ([]string, [][]any) {
+			if bytes.Contains([]byte(cypher), []byte("LIMIT 1")) {
+				return []string{"id", "labels", "title", "zone"}, [][]any{{"A1", "[Asset]", "Boiler", "north"}}
+			}
+			return []string{"nbr_id", "nbr_labels", "nbr_title", "nbr_zone", "rel", "from_id", "to_id", "rel_status", "rel_confidence"},
+				[][]any{{"A2", "[Asset]", "Pump", "south", "FEEDS", "A1", "A2", "confirmed", 0.95}}
+		},
+	}
+	e.fabric = recordingGraphFabric{Fabric: fabriqtest.NewFabric(world), g: rg}
+	srv := buildServer(t, e)
+	defer srv.Close()
+
+	resp := get(t, srv, "/admin/graph/neighbors?type=asset&id=A1")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	var got graphSubgraphResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	var sawLabelMatch bool
+	for _, q := range rg.lastQueries {
+		if bytes.Contains([]byte(q), []byte("MATCH (n:Asset {id: $id})")) {
+			sawLabelMatch = true
+			break
+		}
+	}
+	if !sawLabelMatch {
+		t.Fatalf("expected label-indexed MATCH (n:Asset {id: $id}), got %q", rg.lastQueries)
+	}
+	if len(got.Nodes) != 2 {
+		t.Fatalf("nodes = %+v, want 2", got.Nodes)
+	}
+	// Label "Asset" must map back to entity name "asset" and human label "Boiler".
+	if got.Nodes[0].Type != "asset" || got.Nodes[0].Label != "Boiler" || got.Nodes[0].Props["zone"] != "north" {
+		t.Fatalf("source node = %+v", got.Nodes[0])
+	}
+	if len(got.Edges) != 1 || got.Edges[0].Props["status"] != "confirmed" || got.Edges[0].Props["confidence"] != 0.95 {
+		t.Fatalf("edges = %+v, want edge props status/confidence", got.Edges)
 	}
 }

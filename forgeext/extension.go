@@ -318,9 +318,12 @@ func (e *Extension) Ready(ctx context.Context) error {
 	if err := stores.PingAnalytics(ctx); err != nil {
 		return err
 	}
-	if stores.Falkor != nil {
-		if err := stores.Falkor.PingReadiness(ctx); err != nil {
-			return errors.New("fabriq: falkordb is not reachable")
+	if stores.GraphConfigured() {
+		if err := stores.PingGraphReadiness(ctx); err != nil {
+			if stores.Falkor != nil {
+				return errors.New("fabriq: falkordb is not reachable")
+			}
+			return errors.New("fabriq: graph store is not reachable")
 		}
 	}
 	if stores.SearchConfigured() {

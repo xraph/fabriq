@@ -213,6 +213,199 @@ func TestFakeGraph_MutationsAndVersionGating(t *testing.T) {
 	}
 }
 
+func TestFakeGraph_StaleDeleteLabelsAndReifiedEdges(t *testing.T) {
+	w := fabriqtest.NewWorld(ftRegistry(t))
+	ctx := ftCtx(t, "acme")
+	target := registry.GraphName("acme")
+
+	// Seed node v3 with extra label Pump.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.NodeUpsert{Label: "Asset", ExtraLabels: []string{"Pump"}, ID: "A1", Props: map[string]any{"name": "P"}, Version: 3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !w.Graph.HasLabel(target, "Asset", "A1", "Pump") {
+		t.Fatal("expected Pump extra label")
+	}
+
+	// Stale NodeDelete (v2 < v3) must be ignored.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.NodeDelete{Label: "Asset", ID: "A1", Version: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.Graph.Node(target, "Asset", "A1"); !ok {
+		t.Fatal("stale NodeDelete removed v3 node")
+	}
+
+	// ReplaceExtraLabels at v4 removes Pump and sets Valve.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.NodeUpsert{Label: "Asset", ExtraLabels: []string{"Valve"}, ReplaceExtraLabels: true, ID: "A1", Props: map[string]any{"name": "V"}, Version: 4},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w.Graph.HasLabel(target, "Asset", "A1", "Pump") || !w.Graph.HasLabel(target, "Asset", "A1", "Valve") {
+		t.Fatal("ReplaceExtraLabels did not replace Pump with Valve")
+	}
+
+	// Explicit RemoveLabels at v5 removes Valve.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.NodeUpsert{Label: "Asset", RemoveLabels: []string{"Valve"}, ID: "A1", Props: map[string]any{"name": "V2"}, Version: 5},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w.Graph.HasLabel(target, "Asset", "A1", "Valve") {
+		t.Fatal("RemoveLabels did not remove Valve")
+	}
+
+	// RelUpsert create, update replacing type/props, stale replay ignored, RelDelete gated.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.RelUpsert{ID: "E1", Entity: "link", Type: "SIMILAR", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Props: map[string]any{"status": "tentative"}, Version: 1},
+		projection.RelUpsert{ID: "E1", Entity: "link", Type: "CONFIRMED", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Props: map[string]any{"status": "confirmed"}, Version: 2},
+		projection.RelUpsert{ID: "E1", Entity: "link", Type: "SIMILAR", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Props: map[string]any{"status": "stale"}, Version: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rel, ok := w.Graph.Rel(target, "E1")
+	if !ok || rel.Type != "CONFIRMED" || rel.Props["status"] != "confirmed" || rel.Entity != "link" {
+		t.Fatalf("unexpected rel: %+v ok=%v", rel, ok)
+	}
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.RelDelete{ID: "E1", Version: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.Graph.Rel(target, "E1"); !ok {
+		t.Fatal("stale RelDelete removed v2 rel")
+	}
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.RelDelete{ID: "E1", Version: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.Graph.Rel(target, "E1"); ok {
+		t.Fatal("v2 RelDelete did not remove rel")
+	}
+}
+
+func TestFakeGraph_TombstonesEndpointGhostsAndPropOverlay(t *testing.T) {
+	w := fabriqtest.NewWorld(ftRegistry(t))
+	ctx := ftCtx(t, "acme")
+	target := registry.GraphName("acme")
+
+	// Node tombstone blocks stale upsert and allows higher-version recreate.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.NodeUpsert{Label: "Asset", ID: "A1", Props: map[string]any{"name": "Pump", "tag": "legacy"}, Version: 1},
+		projection.NodeUpsert{Label: "Asset", ID: "A1", Props: map[string]any{"tag": nil}, Version: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n, ok := w.Graph.Node(target, "Asset", "A1")
+	if !ok || n.Props["name"] != "Pump" {
+		t.Fatalf("incremental upsert dropped existing prop: %+v ok=%v", n, ok)
+	}
+	if _, hasTag := n.Props["tag"]; hasTag {
+		t.Fatalf("nil prop value should delete key: %+v", n.Props)
+	}
+
+	// Delete A1 at v3 -> stale v2 upsert ignored -> v4 recreate succeeds.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.NodeDelete{Label: "Asset", ID: "A1", Version: 3},
+		projection.NodeUpsert{Label: "Asset", ID: "A1", Props: map[string]any{"name": "Ghost"}, Version: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.Graph.Node(target, "Asset", "A1"); ok {
+		t.Fatal("stale upsert resurrected deleted node")
+	}
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.NodeUpsert{Label: "Asset", ID: "A1", Props: map[string]any{"name": "Reborn"}, Version: 4},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := w.Graph.Node(target, "Asset", "A1"); !ok || n.Props["name"] != "Reborn" {
+		t.Fatalf("v4 recreate failed: %+v ok=%v", n, ok)
+	}
+
+	// Out-of-order delete before create blocks stale create.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.NodeDelete{Label: "Site", ID: "S9", Version: 2},
+		projection.NodeUpsert{Label: "Site", ID: "S9", Props: map[string]any{"name": "Late"}, Version: 1},
+		projection.EdgeUpsert{Rel: "LOCATED_AT", FromLabel: "Asset", FromID: "A1", ToLabel: "Site", ToID: "S9", Version: 4},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.Graph.Node(target, "Site", "S9"); ok {
+		t.Fatal("out-of-order delete did not block stale create")
+	}
+	if w.Graph.HasEdge(target, "LOCATED_AT", "Asset", "A1", "Site", "S9") {
+		t.Fatal("EdgeUpsert created edge to tombstoned node")
+	}
+
+	// Rel tombstone blocks stale upsert and allows higher-version recreate.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.RelUpsert{ID: "E9", Entity: "link", Type: "SIMILAR", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Version: 1},
+		projection.RelDelete{ID: "E9", Entity: "link", Version: 2},
+		projection.RelUpsert{ID: "E9", Entity: "link", Type: "SIMILAR", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Version: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.Graph.Rel(target, "E9"); ok {
+		t.Fatal("stale RelUpsert resurrected deleted reified edge")
+	}
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.RelUpsert{ID: "E9", Entity: "link", Type: "SIMILAR", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Version: 3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.Graph.Rel(target, "E9"); !ok {
+		t.Fatal("v3 RelUpsert did not recreate deleted reified edge")
+	}
+
+	// RelUpsert must not create edge targeting a tombstoned endpoint.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.RelUpsert{ID: "E10", Entity: "link", Type: "LOCATED_AT", FromLabel: "Asset", FromID: "A1", ToLabel: "Site", ToID: "S9", Version: 5},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.Graph.Rel(target, "E10"); ok {
+		t.Fatal("RelUpsert created edge to tombstoned endpoint")
+	}
+
+	// Empty RelUpsert.ID / RelDelete.ID must be rejected.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.RelUpsert{ID: "", Type: "SIMILAR", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Version: 1},
+	}); err == nil {
+		t.Fatal("expected error for empty RelUpsert.ID")
+	}
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.RelDelete{ID: "", Version: 1},
+	}); err == nil {
+		t.Fatal("expected error for empty RelDelete.ID")
+	}
+
+	// NodeUpsert props["id"] = nil must not delete "id".
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.NodeUpsert{Label: "Asset", ID: "A1", Props: map[string]any{"id": nil}, Version: 5},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := w.Graph.Node(target, "Asset", "A1"); !ok || n.Props["id"] != "A1" {
+		t.Fatalf("NodeUpsert id=nil clobbered id: %+v ok=%v", n, ok)
+	}
+
+	// RelUpsert preserves omitted props when type/endpoints unchanged.
+	if err := w.Graph.ApplyMutations(ctx, target, []projection.Mutation{
+		projection.RelUpsert{ID: "E9", Entity: "link", Type: "SIMILAR", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Props: map[string]any{"a": "1", "b": "2"}, Version: 4},
+		projection.RelUpsert{ID: "E9", Entity: "link", Type: "SIMILAR", FromLabel: "Asset", FromID: "A1", ToLabel: "Asset", ToID: "A2", Props: map[string]any{"a": "new"}, Version: 5},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rel, ok := w.Graph.Rel(target, "E9"); !ok || rel.Props["a"] != "new" || rel.Props["b"] != "2" {
+		t.Fatalf("RelUpsert lost omitted prop on same type/endpoints: %+v ok=%v", rel, ok)
+	}
+}
+
 func TestFakeGraph_TraverseAndHydrate(t *testing.T) {
 	w := fabriqtest.NewWorld(ftRegistry(t))
 	x, _ := command.NewExecutor(w.Registry, w.Store)

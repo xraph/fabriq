@@ -80,6 +80,10 @@ func storeConfigFromEnv(getenv func(string) string) fabriq.Config {
 			TLSMode:  getenv("FABRIQ_REDIS_TLS_MODE"),
 			CACert:   getenv("FABRIQ_REDIS_CA_CERT"),
 		},
+		Graph: fabriq.GraphConfig{
+			Backend: getenv("FABRIQ_GRAPH_BACKEND"),
+			DSN:     getenv("FABRIQ_GRAPH_DSN"),
+		},
 		FalkorDB: fabriq.FalkorDBConfig{
 			Addr:     getenv("FABRIQ_FALKORDB_ADDR"),
 			Username: getenv("FABRIQ_FALKORDB_USERNAME"),

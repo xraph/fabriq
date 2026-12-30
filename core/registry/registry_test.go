@@ -329,6 +329,54 @@ func TestRegister_GraphEdge_Failures(t *testing.T) {
 	}
 }
 
+func TestRegister_GraphProps_ValidAndInvalid(t *testing.T) {
+	t.Run("valid allowlist", func(t *testing.T) {
+		spec := siteSpec()
+		spec.GraphNode = "Site"
+		spec.GraphProps = []string{"name"}
+		if err := registry.New().Register(spec); err != nil {
+			t.Fatalf("valid GraphProps rejected: %v", err)
+		}
+	})
+	t.Run("missing GraphNode", func(t *testing.T) {
+		spec := siteSpec()
+		spec.GraphNode = ""
+		spec.GraphProps = []string{"name"}
+		err := registry.New().Register(spec)
+		if err == nil || !strings.Contains(err.Error(), "GraphNode is empty") {
+			t.Fatalf("err = %v, want GraphNode is empty", err)
+		}
+	})
+	t.Run("unknown column", func(t *testing.T) {
+		spec := siteSpec()
+		spec.GraphNode = "Site"
+		spec.GraphProps = []string{"no_such_col"}
+		err := registry.New().Register(spec)
+		if err == nil || !strings.Contains(err.Error(), "no_such_col") {
+			t.Fatalf("err = %v, want unknown column error", err)
+		}
+	})
+	t.Run("exclusive with GraphEdge", func(t *testing.T) {
+		spec := registry.EntitySpec{
+			Name:       "kgedge",
+			Kind:       registry.KindAggregate,
+			Model:      (*testKGEdge)(nil),
+			GraphProps: []string{"status"},
+			GraphEdge: &registry.GraphEdgeSpec{
+				TypeField:   "type",
+				SourceField: "source_id",
+				TargetField: "target_id",
+				SourceLabel: "Node",
+				TargetLabel: "Node",
+			},
+		}
+		err := registry.New().Register(spec)
+		if err == nil || !strings.Contains(err.Error(), "GraphEdge") {
+			t.Fatalf("err = %v, want GraphEdge exclusivity error", err)
+		}
+	})
+}
+
 func BenchmarkRegistryGet(b *testing.B) {
 	r := registry.New()
 	if err := r.Register(siteSpec()); err != nil {

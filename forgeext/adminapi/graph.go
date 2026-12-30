@@ -3,11 +3,16 @@ package adminapi
 import (
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/xraph/forge"
+
+	"github.com/xraph/fabriq/core/query"
+	"github.com/xraph/fabriq/core/registry"
+	"github.com/xraph/fabriq/core/tenant"
 )
 
 // defaultNeighborLimit caps 1-hop neighbour expansion when the caller passes no
@@ -23,9 +28,13 @@ const maxGraphNodes = 200
 // the hop count regardless of what the caller requests.
 const maxTraverseDepth = 3
 
+var graphIdentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+
+func validGraphIdent(s string) bool { return graphIdentPattern.MatchString(s) }
+
 // graphNode is one node in a graph subgraph response. Type is the node's
-// primary label (best-effort) and Props carries the scalar node properties the
-// query projected.
+// registered entity name (or primary label when unregistered), Label is a
+// human-readable display string, and Props carries scalar node properties.
 type graphNode struct {
 	ID    string         `json:"id"`
 	Type  string         `json:"type,omitempty"`
@@ -50,7 +59,7 @@ type graphSubgraphResponse struct {
 
 // traverseRequest is the body for POST {BasePath}/graph/traverse.
 type traverseRequest struct {
-	// Type is the node's primary label / entity type (e.g. "product").
+	// Type is the node's entity type or primary label (e.g. "product").
 	Type string `json:"type"`
 	// ID is the id of the root node to traverse from.
 	ID string `json:"id"`
@@ -76,11 +85,96 @@ type graphQueryResponse struct {
 	Rows    [][]any  `json:"rows"`
 }
 
-// mutatingCypherKeywords are the clause keywords that make a Cypher statement a
-// write. The /graph/query endpoint is read-only (the adapter runs GRAPH.RO_QUERY
-// and documents Query as read-only), so a statement containing any of these is
-// rejected up front with 400 rather than relying solely on the adapter.
-var mutatingCypherKeywords = []string{"CREATE", "MERGE", "DELETE", "SET", "REMOVE", "DROP"}
+// graphSchemaInfo captures registry-derived label and property metadata used to
+// build index-friendly, domain-accurate admin graph queries.
+type graphSchemaInfo struct {
+	nodeProps     []string
+	edgeProps     []string
+	labelToEntity map[string]string
+	reg           *registry.Registry
+}
+
+func buildGraphSchemaInfo(reg *registry.Registry) graphSchemaInfo {
+	nodeSet := map[string]struct{}{
+		"name": {}, "title": {}, "sku": {}, "status": {},
+	}
+	edgeSet := map[string]struct{}{
+		"status": {}, "confidence": {}, "weight": {},
+	}
+	labelToEntity := map[string]string{}
+	if reg != nil {
+		for _, ent := range reg.All() {
+			if ent.Spec.GraphNode != "" {
+				labelToEntity[ent.Spec.GraphNode] = ent.Spec.Name
+				if len(ent.Spec.GraphProps) > 0 {
+					for _, p := range ent.Spec.GraphProps {
+						if validGraphIdent(p) && p != "id" && p != "tenant_id" && p != "version" {
+							nodeSet[p] = struct{}{}
+						}
+					}
+				}
+			}
+			if ent.Spec.GraphEdge != nil {
+				for _, p := range ent.Spec.GraphEdge.PropFields {
+					if validGraphIdent(p) && p != "id" && p != "version" && p != "_entity" {
+						edgeSet[p] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	return graphSchemaInfo{
+		nodeProps:     sortedKeys(nodeSet),
+		edgeProps:     sortedKeys(edgeSet),
+		labelToEntity: labelToEntity,
+		reg:           reg,
+	}
+}
+
+func (s graphSchemaInfo) resolveLabel(entityType string) string {
+	if s.reg == nil {
+		return ""
+	}
+	if ent, ok := s.reg.Get(entityType); ok && validGraphIdent(ent.Spec.GraphNode) {
+		return ent.Spec.GraphNode
+	}
+	for label := range s.labelToEntity {
+		if strings.EqualFold(label, entityType) && validGraphIdent(label) {
+			return label
+		}
+	}
+	return ""
+}
+
+func (s graphSchemaInfo) entityForLabel(graphLabel, fallback string) string {
+	if entName, ok := s.labelToEntity[graphLabel]; ok {
+		return entName
+	}
+	if graphLabel != "" {
+		return graphLabel
+	}
+	return fallback
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func projectProps(variable, aliasPrefix string, keys []string) string {
+	if len(keys) == 0 {
+		return ""
+	}
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = variable + "." + k + " AS " + aliasPrefix + k
+	}
+	return ", " + strings.Join(parts, ", ")
+}
 
 // registerGraphRoutes wires the knowledge-graph exploration routes onto the
 // given router. They share the same route options (auth/tenant middleware) as
@@ -118,19 +212,6 @@ func (c *adminController) registerGraphRoutes(r forge.Router) error {
 }
 
 // handleGraphNeighbors serves GET {BasePath}/graph/neighbors.
-//
-// Required query params:
-//
-//	type  the node's primary label / entity type (e.g. "product")
-//	id    the node id to expand
-//
-// Optional query params:
-//
-//	limit cap on the number of 1-hop relationships expanded (default 50)
-//
-// It returns the {nodes, edges} subgraph containing the source node, its 1-hop
-// neighbours, and the connecting edges. Returns 400 when type or id is missing
-// and 501 when the instance has no graph backend configured.
 func (c *adminController) handleGraphNeighbors(ctx forge.Context) error {
 	fab, err := c.ext.resolveFabric()
 	if err != nil {
@@ -159,36 +240,65 @@ func (c *adminController) handleGraphNeighbors(ctx forge.Context) error {
 	}
 
 	reqCtx := ctx.Request().Context()
+	if _, scoped := tenant.ScopeFromContext(reqCtx); rawCypherBlockedForScope(scoped) {
+		return forge.Forbidden("raw Cypher playground is not permitted for scoped callers")
+	}
 	g := fab.Graph()
 	if !graphConfigured(reqCtx, g) {
 		return c.graphNotConfigured(ctx)
 	}
 
+	reg, _ := c.ext.resolveRegistry()
+	info := buildGraphSchemaInfo(reg)
+	resolvedLabel := info.resolveLabel(entityType)
+	nodeMatch := "(n {id: $id})"
+	if resolvedLabel != "" {
+		nodeMatch = "(n:" + resolvedLabel + " {id: $id})"
+	}
+
+	_, scoped := tenant.ScopeFromContext(reqCtx)
 	sub := newSubgraph()
 
-	// Seed the source node first so a node with no relationships still returns
-	// itself. The id/label come straight from the request — the node is hydrated
-	// with whatever scalar props the neighbour query surfaces (or the source
-	// query below) — and a bare node is always present.
-	sub.addNode(id, entityType, nil)
-
-	// Hydrate the source node's scalar props (best-effort: a node that does not
-	// exist in the graph simply yields no row).
+	// Hydrate the source node's scalar props.
+	var srcPreds []string
+	if resolvedLabel == "" {
+		srcPreds = append(srcPreds, "NOT ('_FabriqTombstone' IN labels(n))")
+	}
+	if scoped {
+		srcPreds = append(srcPreds, "(n.scope_id IS NULL OR n.scope_id = $scope)")
+	}
+	srcWhere := joinWhere(srcPreds)
 	var srcRows []map[string]any
-	srcCypher := "MATCH (n {id: $id}) RETURN n.id AS id, labels(n) AS labels, n.name AS name, n.sku AS sku, n.status AS status LIMIT 1"
+	srcCypher := "MATCH " + nodeMatch + srcWhere + " RETURN n.id AS id, labels(n) AS labels" +
+		projectProps("n", "", info.nodeProps) + " LIMIT 1"
 	if qErr := g.Query(reqCtx, srcCypher, map[string]any{"id": id}, &srcRows); qErr != nil {
 		return renderError(ctx, qErr)
 	}
 	for _, row := range srcRows {
-		sub.mergeNodeRow(row["id"], firstLabel(row["labels"]), entityType, scalarProps(row, "name", "sku", "status"))
+		props := scalarProps(row, info.nodeProps...)
+		lbl := firstLabel(row["labels"])
+		sub.mergeNodeRow(row["id"], info.entityForLabel(lbl, entityType), displayLabel(props, lbl, entityType), hasNameOrTitle(props), props)
 	}
 
-	// Expand 1-hop neighbours and the connecting edges.
+	// Expand 1-hop neighbours and the connecting edges (including edge properties).
+	var nbrPreds []string
+	if resolvedLabel == "" {
+		nbrPreds = append(nbrPreds, "NOT ('_FabriqTombstone' IN labels(n))")
+	}
+	nbrPreds = append(nbrPreds, "NOT ('_FabriqTombstone' IN labels(m))")
+	if scoped {
+		nbrPreds = append(nbrPreds,
+			"(n.scope_id IS NULL OR n.scope_id = $scope)",
+			"(m.scope_id IS NULL OR m.scope_id = $scope)",
+			"(r.scope_id IS NULL OR r.scope_id = $scope)")
+	}
+	nbrWhere := joinWhere(nbrPreds)
 	var rows []map[string]any
-	cypher := `MATCH (n {id: $id})-[r]-(m)
-RETURN m.id AS nbr_id, labels(m) AS nbr_labels, m.name AS nbr_name, m.sku AS nbr_sku, m.status AS nbr_status,
-       type(r) AS rel, startNode(r).id AS from_id, endNode(r).id AS to_id
-LIMIT $limit`
+	cypher := "MATCH " + nodeMatch + "-[r]-(m)" + nbrWhere + " RETURN m.id AS nbr_id, labels(m) AS nbr_labels" +
+		projectProps("m", "nbr_", info.nodeProps) +
+		", r.id AS rel_id, type(r) AS rel, startNode(r).id AS from_id, endNode(r).id AS to_id" +
+		projectProps("r", "rel_", info.edgeProps) +
+		" LIMIT $limit"
 	params := map[string]any{"id": id, "limit": limit}
 	if qErr := g.Query(reqCtx, cypher, params, &rows); qErr != nil {
 		return renderError(ctx, qErr)
@@ -197,25 +307,18 @@ LIMIT $limit`
 	for _, row := range rows {
 		nbrID := asGraphString(row["nbr_id"])
 		if nbrID != "" {
-			sub.mergeNodeRow(row["nbr_id"], firstLabel(row["nbr_labels"]), "",
-				scalarPropsPrefixed(row, "nbr_", "name", "sku", "status"))
+			props := scalarPropsPrefixed(row, "nbr_", info.nodeProps...)
+			lbl := firstLabel(row["nbr_labels"])
+			sub.mergeNodeRow(row["nbr_id"], info.entityForLabel(lbl, ""), displayLabel(props, lbl, ""), hasNameOrTitle(props), props)
 		}
-		sub.addEdge(asGraphString(row["from_id"]), asGraphString(row["to_id"]), asGraphString(row["rel"]), nil)
+		edgeProps := scalarPropsPrefixed(row, "rel_", info.edgeProps...)
+		sub.addEdgeWithID(asGraphString(row["from_id"]), asGraphString(row["to_id"]), asGraphString(row["rel"]), asGraphString(row["rel_id"]), edgeProps)
 	}
 
 	return ctx.JSON(http.StatusOK, sub.response())
 }
 
 // handleGraphTraverse serves POST {BasePath}/graph/traverse.
-//
-// Request body:
-//
-//	{ "type": "product", "id": "<id>", "depth": 2, "limit": 200 }
-//
-// It runs a variable-length traversal to depth (clamped to [1, maxTraverseDepth])
-// and returns the deduped {nodes, edges} subgraph, capped at limit nodes
-// (default/maximum maxGraphNodes). Returns 400 when type or id is missing and
-// 501 when the instance has no graph backend configured.
 func (c *adminController) handleGraphTraverse(ctx forge.Context) error {
 	fab, err := c.ext.resolveFabric()
 	if err != nil {
@@ -247,25 +350,44 @@ func (c *adminController) handleGraphTraverse(ctx forge.Context) error {
 	}
 
 	reqCtx := ctx.Request().Context()
+	if _, scoped := tenant.ScopeFromContext(reqCtx); rawCypherBlockedForScope(scoped) {
+		return forge.Forbidden("raw Cypher playground is not permitted for scoped callers")
+	}
 	g := fab.Graph()
 	if !graphConfigured(reqCtx, g) {
 		return c.graphNotConfigured(ctx)
 	}
 
-	sub := newSubgraph()
-	sub.addNode(req.ID, req.Type, nil)
+	reg, _ := c.ext.resolveRegistry()
+	info := buildGraphSchemaInfo(reg)
+	nodeMatch := "(n {id: $id})"
+	if label := info.resolveLabel(req.Type); label != "" {
+		nodeMatch = "(n:" + label + " {id: $id})"
+	}
 
-	// Variable-length traversal. The depth bound is interpolated into the pattern
-	// (FalkorDB does not parameterize the range bound) from a server-clamped
-	// integer, so it cannot carry injection. Path rows are unrolled into the
-	// per-relationship pairs the subgraph builder dedupes.
-	cypher := `MATCH p = (n {id: $id})-[*1..` + strconv.Itoa(depth) + `]-(m)
-WITH relationships(p) AS rels
-UNWIND rels AS r
-RETURN DISTINCT startNode(r).id AS from_id, labels(startNode(r)) AS from_labels, startNode(r).name AS from_name,
-       endNode(r).id AS to_id, labels(endNode(r)) AS to_labels, endNode(r).name AS to_name,
-       type(r) AS rel
-LIMIT $limit`
+	_, scoped := tenant.ScopeFromContext(reqCtx)
+	sub := newSubgraph()
+
+	// Depth bound is server-clamped to [1, maxTraverseDepth].
+	// Keep ALL(x IN nodes(p) ...) exclusively for scoped queries (blocked
+	// above); filter tombstones on startNode(r)/endNode(r) after UNWIND so
+	// the query stays inside internal/cypher's supported subset as well.
+	travWhere := ""
+	if scoped {
+		travWhere = " WHERE ALL(x IN nodes(p) WHERE NOT ('_FabriqTombstone' IN labels(x)))" +
+			" AND ALL(x IN nodes(p) WHERE x.scope_id IS NULL OR x.scope_id = $scope)" +
+			" AND ALL(rel IN relationships(p) WHERE rel.scope_id IS NULL OR rel.scope_id = $scope)"
+	}
+	cypher := "MATCH p = " + nodeMatch + "-[*1.." + strconv.Itoa(depth) + "]-(m)" + travWhere +
+		" WITH relationships(p) AS rels UNWIND rels AS r" +
+		" WITH r WHERE NOT ('_FabriqTombstone' IN labels(startNode(r))) AND NOT ('_FabriqTombstone' IN labels(endNode(r)))" +
+		" RETURN DISTINCT startNode(r).id AS from_id, labels(startNode(r)) AS from_labels" +
+		projectProps("startNode(r)", "from_", info.nodeProps) +
+		", endNode(r).id AS to_id, labels(endNode(r)) AS to_labels" +
+		projectProps("endNode(r)", "to_", info.nodeProps) +
+		", r.id AS rel_id, type(r) AS rel" +
+		projectProps("r", "rel_", info.edgeProps) +
+		" LIMIT $limit"
 	params := map[string]any{"id": req.ID, "limit": nodeLimit * maxTraverseDepth}
 
 	var rows []map[string]any
@@ -274,20 +396,26 @@ LIMIT $limit`
 	}
 
 	for _, row := range rows {
-		if len(sub.nodeIndex) >= nodeLimit {
-			break
-		}
 		fromID := asGraphString(row["from_id"])
+		fromLbl := firstLabel(row["from_labels"])
+		fromType := info.entityForLabel(fromLbl, "")
 		toID := asGraphString(row["to_id"])
-		if fromID != "" {
-			sub.mergeNodeRow(row["from_id"], firstLabel(row["from_labels"]), "",
-				scalarPropsPrefixed(row, "from_", "name"))
+		toLbl := firstLabel(row["to_labels"])
+		toType := info.entityForLabel(toLbl, "")
+		fromOK := fromID != "" && (sub.hasNodeFor(fromType, fromID) || len(sub.nodes) < nodeLimit)
+		if fromOK {
+			props := scalarPropsPrefixed(row, "from_", info.nodeProps...)
+			sub.mergeNodeRow(row["from_id"], fromType, displayLabel(props, fromLbl, ""), hasNameOrTitle(props), props)
 		}
-		if toID != "" {
-			sub.mergeNodeRow(row["to_id"], firstLabel(row["to_labels"]), "",
-				scalarPropsPrefixed(row, "to_", "name"))
+		toOK := toID != "" && (sub.hasNodeFor(toType, toID) || len(sub.nodes) < nodeLimit)
+		if toOK {
+			props := scalarPropsPrefixed(row, "to_", info.nodeProps...)
+			sub.mergeNodeRow(row["to_id"], toType, displayLabel(props, toLbl, ""), hasNameOrTitle(props), props)
 		}
-		sub.addEdge(fromID, toID, asGraphString(row["rel"]), nil)
+		if fromOK && toOK {
+			edgeProps := scalarPropsPrefixed(row, "rel_", info.edgeProps...)
+			sub.addEdgeWithID(fromID, toID, asGraphString(row["rel"]), asGraphString(row["rel_id"]), edgeProps)
+		}
 	}
 
 	return ctx.JSON(http.StatusOK, sub.response())
@@ -295,16 +423,6 @@ LIMIT $limit`
 
 // handleGraphQuery serves POST {BasePath}/graph/query — the read-only Cypher
 // playground.
-//
-// Request body:
-//
-//	{ "cypher": "MATCH (n) RETURN n.id LIMIT 5", "params": {"x": 1} }
-//
-// The adapter's Query is read-only (GRAPH.RO_QUERY); this handler additionally
-// rejects statements that contain an obviously-mutating clause keyword
-// (CREATE/MERGE/DELETE/SET/REMOVE/DROP) with 400 before issuing the query.
-// Returns 400 for an empty or mutating query and 501 when the instance has no
-// graph backend configured.
 func (c *adminController) handleGraphQuery(ctx forge.Context) error {
 	fab, err := c.ext.resolveFabric()
 	if err != nil {
@@ -319,20 +437,19 @@ func (c *adminController) handleGraphQuery(ctx forge.Context) error {
 	if cypher == "" {
 		return forge.BadRequest("field 'cypher' is required")
 	}
-	if containsMutatingClause(cypher) {
-		return forge.BadRequest("read-only queries only: CREATE/MERGE/DELETE/SET/REMOVE/DROP are not permitted")
+	if verr := query.ValidateReadOnlyCypher(cypher); verr != nil {
+		return forge.BadRequest(verr.Error())
 	}
 
 	reqCtx := ctx.Request().Context()
+	if _, scoped := tenant.ScopeFromContext(reqCtx); rawCypherBlockedForScope(scoped) {
+		return forge.Forbidden("raw Cypher playground is not permitted for scoped callers")
+	}
 	g := fab.Graph()
 	if !graphConfigured(reqCtx, g) {
 		return c.graphNotConfigured(ctx)
 	}
 
-	// The adapter scans column-keyed rows into *[]map[string]any. We reshape that
-	// into a stable columns/rows envelope: the column order is taken from the
-	// first row's keys (sorted for determinism) and every row is projected in
-	// that order so the playground renders a uniform table.
 	var rows []map[string]any
 	if qErr := g.Query(reqCtx, cypher, req.Params, &rows); qErr != nil {
 		return renderError(ctx, qErr)
@@ -351,29 +468,16 @@ func (c *adminController) handleGraphQuery(ctx forge.Context) error {
 	return ctx.JSON(http.StatusOK, graphQueryResponse{Columns: columns, Rows: out})
 }
 
-// graphNotConfigured returns the 501 response used when the instance has no
-// graph backend wired. It mirrors the not-configured shape used across the admin
-// surface so the SPA can branch on a stable error payload.
 func (c *adminController) graphNotConfigured(ctx forge.Context) error {
 	return ctx.JSON(http.StatusNotImplemented, map[string]string{"error": "graph not configured"})
 }
 
-// containsMutatingClause reports whether the (case-insensitive) Cypher text
-// contains any mutating clause keyword. It is a conservative substring guard:
-// false positives (e.g. a "CREATE" substring inside a string literal) are
-// acceptable for a read-only playground.
+// containsMutatingClause delegates to the shared query.ValidateReadOnlyCypher
+// guard so the admin playground and agent tool enforce identical rules.
 func containsMutatingClause(cypher string) bool {
-	upper := strings.ToUpper(cypher)
-	for _, kw := range mutatingCypherKeywords {
-		if strings.Contains(upper, kw) {
-			return true
-		}
-	}
-	return false
+	return query.ValidateReadOnlyCypher(cypher) != nil
 }
 
-// columnOrder derives a stable, sorted column list from the union of keys across
-// rows. Sorting keeps the playground table deterministic across requests.
 func columnOrder(rows []map[string]any) []string {
 	seen := map[string]struct{}{}
 	for _, row := range rows {
@@ -389,56 +493,127 @@ func columnOrder(rows []map[string]any) []string {
 	return cols
 }
 
+func displayLabel(props map[string]any, graphLabel, fallback string) string {
+	for _, k := range []string{"name", "title"} {
+		if s, ok := props[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	if graphLabel != "" {
+		return graphLabel
+	}
+	return fallback
+}
+
+func rawCypherBlockedForScope(scoped bool) bool { return scoped }
+
+func hasNameOrTitle(props map[string]any) bool {
+	for _, k := range []string{"name", "title"} {
+		if s, ok := props[k].(string); ok && s != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func joinWhere(preds []string) string {
+	if len(preds) == 0 {
+		return ""
+	}
+	return " WHERE " + strings.Join(preds, " AND ")
+}
+
 // --- subgraph accumulator ----------------------------------------------------
 
-// subgraph accumulates deduped nodes and edges as query rows are scanned.
+type graphNodeKey struct {
+	typ string
+	id  string
+}
+
 type subgraph struct {
-	nodes     []graphNode
-	nodeIndex map[string]int // node id -> index in nodes
-	edges     []graphEdge
-	edgeSeen  map[string]struct{}
+	nodes           []graphNode
+	nodeIndex       map[graphNodeKey]int // (type, node id) -> index in nodes
+	hasDisplayLabel map[graphNodeKey]bool
+	edges           []graphEdge
+	edgeSeen        map[string]struct{}
 }
 
 func newSubgraph() *subgraph {
-	return &subgraph{nodeIndex: map[string]int{}, edgeSeen: map[string]struct{}{}}
+	return &subgraph{
+		nodeIndex:       map[graphNodeKey]int{},
+		hasDisplayLabel: map[graphNodeKey]bool{},
+		edgeSeen:        map[string]struct{}{},
+	}
 }
 
-// addNode inserts a node by id if absent, recording its type/label. It does not
-// overwrite an existing node's type with an empty one.
-func (s *subgraph) addNode(id, typ string, props map[string]any) {
+func (s *subgraph) hasNodeFor(typ, id string) bool {
+	if _, ok := s.nodeIndex[graphNodeKey{typ: typ, id: id}]; ok {
+		return true
+	}
+	if typ != "" {
+		_, ok := s.nodeIndex[graphNodeKey{typ: "", id: id}]
+		return ok
+	}
+	return false
+}
+
+func (s *subgraph) addNode(id, typ, label string, props map[string]any) {
+	s.addNodeWithDisplay(id, typ, label, hasNameOrTitle(props), props)
+}
+
+func (s *subgraph) addNodeWithDisplay(id, typ, label string, display bool, props map[string]any) {
 	if id == "" {
 		return
 	}
-	if idx, ok := s.nodeIndex[id]; ok {
+	if label == "" {
+		label = typ
+	}
+	key := graphNodeKey{typ: typ, id: id}
+	idx, ok := s.nodeIndex[key]
+	if !ok && typ != "" {
+		untyped := graphNodeKey{typ: "", id: id}
+		if uidx, uok := s.nodeIndex[untyped]; uok {
+			delete(s.nodeIndex, untyped)
+			s.nodeIndex[key] = uidx
+			if s.hasDisplayLabel[untyped] {
+				s.hasDisplayLabel[key] = true
+				delete(s.hasDisplayLabel, untyped)
+			}
+			idx, ok = uidx, true
+		}
+	}
+	if ok {
 		if typ != "" && s.nodes[idx].Type == "" {
 			s.nodes[idx].Type = typ
-			s.nodes[idx].Label = typ
+		}
+		if label != "" && (display || !s.hasDisplayLabel[key]) {
+			if display || s.nodes[idx].Label == "" || s.nodes[idx].Label == s.nodes[idx].Type {
+				s.nodes[idx].Label = label
+				if display {
+					s.hasDisplayLabel[key] = true
+				}
+			}
 		}
 		if len(props) > 0 {
 			s.mergeProps(idx, props)
 		}
 		return
 	}
-	s.nodeIndex[id] = len(s.nodes)
-	s.nodes = append(s.nodes, graphNode{ID: id, Type: typ, Label: typ, Props: props})
+	s.nodeIndex[key] = len(s.nodes)
+	if display {
+		s.hasDisplayLabel[key] = true
+	}
+	s.nodes = append(s.nodes, graphNode{ID: id, Type: typ, Label: label, Props: props})
 }
 
-// mergeNodeRow merges a scanned node row: id from the raw cell, label from the
-// graph (falling back to fallbackType), and scalar props.
-func (s *subgraph) mergeNodeRow(rawID any, graphLabel, fallbackType string, props map[string]any) {
+func (s *subgraph) mergeNodeRow(rawID any, typ, label string, display bool, props map[string]any) {
 	id := asGraphString(rawID)
 	if id == "" {
 		return
 	}
-	typ := graphLabel
-	if typ == "" {
-		typ = fallbackType
-	}
-	s.addNode(id, typ, props)
+	s.addNodeWithDisplay(id, typ, label, display, props)
 }
 
-// mergeProps merges props into an existing node, not overwriting set values with
-// nil.
 func (s *subgraph) mergeProps(idx int, props map[string]any) {
 	if s.nodes[idx].Props == nil {
 		s.nodes[idx].Props = map[string]any{}
@@ -451,21 +626,31 @@ func (s *subgraph) mergeProps(idx int, props map[string]any) {
 	}
 }
 
-// addEdge inserts an edge if its (from, rel, to) triple is unseen.
-func (s *subgraph) addEdge(from, to, rel string, props map[string]any) {
+func (s *subgraph) addEdgeWithID(from, to, rel, relID string, props map[string]any) {
 	if from == "" || to == "" || rel == "" {
 		return
 	}
 	key := from + "\x00" + rel + "\x00" + to
+	if relID != "" {
+		key += "\x00id:" + relID
+	}
 	if _, ok := s.edgeSeen[key]; ok {
 		return
 	}
 	s.edgeSeen[key] = struct{}{}
-	s.edges = append(s.edges, graphEdge{From: from, To: to, Rel: rel, Props: props})
+	var outProps map[string]any
+	if len(props) > 0 || relID != "" {
+		outProps = make(map[string]any, len(props)+1)
+		for k, v := range props {
+			outProps[k] = v
+		}
+		if relID != "" {
+			outProps["id"] = relID
+		}
+	}
+	s.edges = append(s.edges, graphEdge{From: from, To: to, Rel: rel, Props: outProps})
 }
 
-// response renders the accumulated subgraph, ensuring non-nil slices for a
-// stable JSON shape.
 func (s *subgraph) response() graphSubgraphResponse {
 	if s.nodes == nil {
 		s.nodes = []graphNode{}
@@ -478,8 +663,6 @@ func (s *subgraph) response() graphSubgraphResponse {
 
 // --- row scalar helpers ------------------------------------------------------
 
-// asGraphString coerces a scanned graph cell to a string. FalkorDB returns
-// scalars as strings/ints; non-strings are formatted, nil becomes "".
 func asGraphString(v any) string {
 	switch val := v.(type) {
 	case nil:
@@ -493,7 +676,6 @@ func asGraphString(v any) string {
 	}
 }
 
-// toInt64Graph coerces an integer-ish cell to int64 (best-effort; 0 otherwise).
 func toInt64Graph(v any) int64 {
 	switch n := v.(type) {
 	case int:
@@ -509,35 +691,33 @@ func toInt64Graph(v any) int64 {
 	}
 }
 
-// firstLabel extracts the primary label from a labels() cell. The FalkorDB
-// adapter decodes a node's label list and stringifies it, so this cell arrives
-// as a Go-formatted slice string like "[Product]" (or "[A B]" for multi-label
-// nodes); it may also arrive as a real []any/[]string slice from other engines.
-// This returns the first label, brackets stripped.
 func firstLabel(v any) string {
 	switch labels := v.(type) {
 	case []any:
-		if len(labels) > 0 {
-			return asGraphString(labels[0])
+		for _, item := range labels {
+			if s := asGraphString(item); s != "" && s != "_FabriqTombstone" {
+				return s
+			}
 		}
 	case []string:
-		if len(labels) > 0 {
-			return labels[0]
+		for _, s := range labels {
+			if s != "" && s != "_FabriqTombstone" {
+				return s
+			}
 		}
 	case string:
 		s := strings.TrimSpace(labels)
 		s = strings.TrimPrefix(s, "[")
 		s = strings.TrimSuffix(s, "]")
-		if idx := strings.IndexByte(s, ' '); idx >= 0 {
-			s = s[:idx] // first label only for a multi-label "[A B]" form
+		for _, part := range strings.Fields(s) {
+			if part != "_FabriqTombstone" {
+				return part
+			}
 		}
-		return s
 	}
 	return ""
 }
 
-// scalarProps builds a props map from the named columns of a row, dropping nil
-// values.
 func scalarProps(row map[string]any, keys ...string) map[string]any {
 	props := map[string]any{}
 	for _, k := range keys {
@@ -551,8 +731,6 @@ func scalarProps(row map[string]any, keys ...string) map[string]any {
 	return props
 }
 
-// scalarPropsPrefixed builds a props map keyed by the bare name from prefixed
-// columns (e.g. prefix "nbr_" + key "name" reads "nbr_name" into "name").
 func scalarPropsPrefixed(row map[string]any, prefix string, keys ...string) map[string]any {
 	props := map[string]any{}
 	for _, k := range keys {

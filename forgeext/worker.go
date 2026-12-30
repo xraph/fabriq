@@ -117,7 +117,7 @@ func (e *Extension) Run(ctx context.Context) error {
 
 	// Scheduled reconciler: leader-elected, one scanner across replicas.
 	reconcileInterval := e.cfg.ReconcileInterval
-	if reconcileInterval > 0 && (stores.Falkor != nil || stores.SearchConfigured()) {
+	if reconcileInterval > 0 && (stores.GraphConfigured() || stores.SearchConfigured()) {
 		reconElector := postgres.NewElector(stores.Postgres, lockKeyReconciler)
 		wg.Add(1)
 		go func() {
@@ -191,7 +191,7 @@ func (e *Extension) Run(ctx context.Context) error {
 			})
 		}()
 	}
-	if stores.Falkor != nil {
+	if stores.GraphConfigured() {
 		engine, err := stores.GraphEngine(e.reg, fab.Upcasters())
 		if err != nil {
 			cancel()
@@ -621,7 +621,7 @@ func (e *Extension) reconcileAll(ctx context.Context) {
 		return
 	}
 	for _, tenantID := range tenants {
-		if stores.Falkor != nil {
+		if stores.GraphConfigured() {
 			if rec, err := stores.GraphReconciler(e.reg); err == nil {
 				reconcileTraced(ctx, rec, "graph", tenantID)
 			}

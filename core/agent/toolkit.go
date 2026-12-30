@@ -69,12 +69,15 @@ func (c *Config) withDefaults() {
 
 // Toolkit is the transport-agnostic agent surface over the fabriq facade.
 type Toolkit struct {
-	fab      query.Fabric
-	reg      *registry.Registry
-	emb      Embedder
-	cfg      Config
-	cas      blob.CAS
-	revEdges map[string][]reverseEdge // cached result of reverseEdgeIndex(reg); built once in NewToolkit
+	fab           query.Fabric
+	reg           *registry.Registry
+	emb           Embedder
+	cfg           Config
+	cas           blob.CAS
+	revEdges      map[string][]reverseEdge      // cached result of reverseEdgeIndex(reg); built once in NewToolkit
+	labelEntities map[string][]string           // GraphNode -> entity names
+	reifiedFwd    map[string][]*registry.Entity // SourceLabel -> GraphEdge entities
+	reifiedRev    map[string][]*registry.Entity // TargetLabel -> GraphEdge entities
 }
 
 // NewToolkit builds a Toolkit. emb may be nil (semantic recall is then skipped).
@@ -89,5 +92,16 @@ func NewToolkit(fab query.Fabric, reg *registry.Registry, emb Embedder, cfg Conf
 	if emb != nil && emb.Dims() != cfg.VectorDims {
 		return nil, fmt.Errorf("agent: embedder dims %d != configured vector dims %d", emb.Dims(), cfg.VectorDims)
 	}
-	return &Toolkit{fab: fab, reg: reg, emb: emb, cfg: cfg, cas: cfg.CAS, revEdges: reverseEdgeIndex(reg)}, nil
+	labelEntities, reifiedFwd, reifiedRev := reifiedEdgeIndexes(reg)
+	return &Toolkit{
+		fab:           fab,
+		reg:           reg,
+		emb:           emb,
+		cfg:           cfg,
+		cas:           cfg.CAS,
+		revEdges:      reverseEdgeIndex(reg),
+		labelEntities: labelEntities,
+		reifiedFwd:    reifiedFwd,
+		reifiedRev:    reifiedRev,
+	}, nil
 }

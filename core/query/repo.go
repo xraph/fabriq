@@ -33,6 +33,7 @@ type Repo[T any] struct {
 	vector   VectorQuerier
 	entity   string
 	node     string              // graph label (EntitySpec.GraphNode); "" = not graphed
+	edges    []registry.EdgeSpec // all declared FK edges on this entity
 	selfRels map[string]struct{} // declared edges whose Target is this entity
 	cache    cache.Cache         // nil = result-set caching off
 	qks      cache.Keyspace      // the entity's result-set keyspace (set with cache)
@@ -55,12 +56,19 @@ func For[T any](reg *registry.Registry, rel RelationalQuerier) (*Repo[T], error)
 		return nil, fmt.Errorf("fabriq: no registered entity for model type %s", t)
 	}
 	selfRels := make(map[string]struct{})
-	for _, e := range ent.Spec.Edges {
+	edges := append([]registry.EdgeSpec(nil), ent.Spec.Edges...)
+	for _, e := range edges {
 		if e.Target == ent.Spec.Name {
 			selfRels[e.Rel] = struct{}{}
 		}
 	}
-	return &Repo[T]{rel: rel, entity: ent.Spec.Name, node: ent.Spec.GraphNode, selfRels: selfRels}, nil
+	return &Repo[T]{
+		rel:      rel,
+		entity:   ent.Spec.Name,
+		node:     ent.Spec.GraphNode,
+		edges:    edges,
+		selfRels: selfRels,
+	}, nil
 }
 
 // WithGraph attaches the graph querier (enables Traverse).
@@ -83,6 +91,9 @@ func (r *Repo[T]) WithResultCache(c cache.Cache, ks cache.Keyspace) *Repo[T] {
 
 // Entity returns the resolved registry entity name.
 func (r *Repo[T]) Entity() string { return r.entity }
+
+// GraphNode returns the entity's graph node label ("" when not graphed).
+func (r *Repo[T]) GraphNode() string { return r.node }
 
 // Get loads one row by id, typed.
 func (r *Repo[T]) Get(ctx context.Context, id string) (*T, error) {
@@ -386,6 +397,9 @@ func (r *Repo[T]) walkCypher(ctx context.Context, rel string, dir walkDir, minHo
 	if r.node == "" {
 		return "", fmt.Errorf("fabriq: entity %q is not projected to the graph (no GraphNode)", r.entity)
 	}
+	if !relIdent.MatchString(r.node) {
+		return "", fmt.Errorf("fabriq: invalid graph label %q", r.node)
+	}
 	if !relIdent.MatchString(rel) {
 		return "", fmt.Errorf("fabriq: invalid relationship type %q", rel)
 	}
@@ -400,20 +414,18 @@ func (r *Repo[T]) walkCypher(ctx context.Context, rel string, dir walkDir, minHo
 		}
 		hop = fmt.Sprintf("*%d..%d", minHops, maxHops)
 	}
-	// Scope predicate: when a secondary scope is set, filter the returned
-	// node (m) to shared rows (scope_id IS NULL) or same-scope rows.
-	// $scope is injected into params by the adapter's scopeParams at Query
-	// time; no explicit param addition is required here.
-	scopeWhere := ""
-	if _, scoped := tenant.ScopeFromContext(ctx); scoped {
-		scopeWhere = " WHERE (m.scope_id IS NULL OR m.scope_id = $scope)"
+	_, scoped := tenant.ScopeFromContext(ctx)
+	arrow := fmt.Sprintf("-[:%s%s]->", rel, hop)
+	if dir == dirIn {
+		arrow = fmt.Sprintf("<-[:%s%s]-", rel, hop)
 	}
-	switch dir {
-	case dirIn:
-		return fmt.Sprintf("MATCH (n:%[1]s {id: $id})<-[:%[2]s%[3]s]-(m:%[1]s)%[4]s RETURN m.id ORDER BY m.id", r.node, rel, hop, scopeWhere), nil
-	default: // dirOut
-		return fmt.Sprintf("MATCH (n:%[1]s {id: $id})-[:%[2]s%[3]s]->(m:%[1]s)%[4]s RETURN m.id ORDER BY m.id", r.node, rel, hop, scopeWhere), nil
+	if scoped {
+		if maxHops > 1 {
+			return fmt.Sprintf("MATCH p = (n:%[1]s {id: $id})%[2]s(m:%[1]s) WHERE ALL(x IN nodes(p) WHERE x.scope_id IS NULL OR x.scope_id = $scope) RETURN m.id ORDER BY m.id", r.node, arrow), nil
+		}
+		return fmt.Sprintf("MATCH (n:%[1]s {id: $id})%[2]s(m:%[1]s) WHERE (n.scope_id IS NULL OR n.scope_id = $scope) AND (m.scope_id IS NULL OR m.scope_id = $scope) RETURN m.id ORDER BY m.id", r.node, arrow), nil
 	}
+	return fmt.Sprintf("MATCH (n:%[1]s {id: $id})%[2]s(m:%[1]s) RETURN m.id ORDER BY m.id", r.node, arrow), nil
 }
 
 // selfRelNames returns the declared self-edge relationship types, sorted,
@@ -425,6 +437,104 @@ func (r *Repo[T]) selfRelNames() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+func (r *Repo[T]) hasEdgeTo(rel, target string) bool {
+	for _, e := range r.edges {
+		if e.Rel == rel && e.Target == target {
+			return true
+		}
+	}
+	return false
+}
+
+// WalkOut follows a declared outgoing cross-entity edge from src (with id) to
+// dst nodes and hydrates the results in one batched GetMany query (using dst's
+// row cache when configured).
+func WalkOut[From, To any](ctx context.Context, src *Repo[From], dst *Repo[To], id, rel string) ([]*To, error) {
+	if src == nil || dst == nil {
+		return nil, fmt.Errorf("fabriq: WalkOut requires non-nil source and target repos")
+	}
+	if src.graph == nil {
+		return nil, fmt.Errorf("fabriq: WalkOut: graph %w (build via fabriq.For)", fabriqerr.ErrStoreNotConfigured)
+	}
+	if src.node == "" || dst.node == "" {
+		return nil, fmt.Errorf("fabriq: WalkOut requires both %q and %q to declare GraphNode", src.entity, dst.entity)
+	}
+	if !relIdent.MatchString(src.node) || !relIdent.MatchString(dst.node) {
+		return nil, fmt.Errorf("fabriq: invalid graph label %q/%q", src.node, dst.node)
+	}
+	if !relIdent.MatchString(rel) {
+		return nil, fmt.Errorf("fabriq: invalid relationship type %q", rel)
+	}
+	if !src.hasEdgeTo(rel, dst.entity) {
+		return nil, fmt.Errorf("fabriq: %q is not a declared edge from %q to %q", rel, src.entity, dst.entity)
+	}
+	scopeWhere := ""
+	if _, scoped := tenant.ScopeFromContext(ctx); scoped {
+		scopeWhere = " WHERE (n.scope_id IS NULL OR n.scope_id = $scope) AND (m.scope_id IS NULL OR m.scope_id = $scope)"
+	}
+	cypher := fmt.Sprintf("MATCH (n:%s {id: $id})-[:%s]->(m:%s)%s RETURN m.id ORDER BY m.id", src.node, rel, dst.node, scopeWhere)
+	return crossWalkHydrate(ctx, src.graph, dst, src.entity, rel, dirOut, id, cypher)
+}
+
+// WalkIn follows a declared incoming cross-entity edge into dst (with id) from
+// src nodes and hydrates the results in one batched GetMany query (using src's
+// row cache when configured).
+func WalkIn[To, From any](ctx context.Context, dst *Repo[To], src *Repo[From], id, rel string) ([]*From, error) {
+	if dst == nil || src == nil {
+		return nil, fmt.Errorf("fabriq: WalkIn requires non-nil source and target repos")
+	}
+	g := dst.graph
+	if g == nil {
+		g = src.graph
+	}
+	if g == nil {
+		return nil, fmt.Errorf("fabriq: WalkIn: graph %w (build via fabriq.For)", fabriqerr.ErrStoreNotConfigured)
+	}
+	if dst.node == "" || src.node == "" {
+		return nil, fmt.Errorf("fabriq: WalkIn requires both %q and %q to declare GraphNode", dst.entity, src.entity)
+	}
+	if !relIdent.MatchString(dst.node) || !relIdent.MatchString(src.node) {
+		return nil, fmt.Errorf("fabriq: invalid graph label %q/%q", dst.node, src.node)
+	}
+	if !relIdent.MatchString(rel) {
+		return nil, fmt.Errorf("fabriq: invalid relationship type %q", rel)
+	}
+	if !src.hasEdgeTo(rel, dst.entity) {
+		return nil, fmt.Errorf("fabriq: %q is not a declared edge from %q to %q", rel, src.entity, dst.entity)
+	}
+	scopeWhere := ""
+	if _, scoped := tenant.ScopeFromContext(ctx); scoped {
+		scopeWhere = " WHERE (n.scope_id IS NULL OR n.scope_id = $scope) AND (m.scope_id IS NULL OR m.scope_id = $scope)"
+	}
+	cypher := fmt.Sprintf("MATCH (n:%s {id: $id})<-[:%s]-(m:%s)%s RETURN m.id ORDER BY m.id", dst.node, rel, src.node, scopeWhere)
+	return crossWalkHydrate(ctx, g, src, dst.entity, rel, dirIn, id, cypher)
+}
+
+func crossWalkHydrate[Target any](ctx context.Context, g GraphQuerier, target *Repo[Target], anchorEntity, rel string, dir walkDir, id, cypher string) ([]*Target, error) {
+	load := func(lctx context.Context) ([]string, error) {
+		var ids []string
+		if err := g.Query(lctx, cypher, map[string]any{"id": id}, &ids); err != nil {
+			return nil, fmt.Errorf("fabriq: cross-entity graph walk: %w", err)
+		}
+		return dedupeStrings(ids), nil
+	}
+	if target.cache == nil {
+		ids, err := load(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return target.GetMany(ctx, ids)
+	}
+	type crossWalkFP struct {
+		K      string
+		Anchor string
+		Rel    string
+		Dir    walkDir
+		ID     string
+	}
+	return target.cachedHydrate(ctx, crossWalkFP{K: "crosswalk", Anchor: anchorEntity, Rel: rel, Dir: dir, ID: id}, load)
 }
 
 // dedupeStrings drops repeats while preserving first-seen order — a

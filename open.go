@@ -16,8 +16,10 @@ import (
 	"github.com/xraph/fabriq/adapters/chanalytics"
 	"github.com/xraph/fabriq/adapters/elastic"
 	"github.com/xraph/fabriq/adapters/falkordb"
+	"github.com/xraph/fabriq/adapters/memgraph"
 	"github.com/xraph/fabriq/adapters/opensearch"
 	"github.com/xraph/fabriq/adapters/pganalytics"
+	"github.com/xraph/fabriq/adapters/pggraph"
 	"github.com/xraph/fabriq/adapters/postgres"
 	"github.com/xraph/fabriq/adapters/redis"
 	"github.com/xraph/fabriq/adapters/search"
@@ -241,20 +243,9 @@ func Open(ctx context.Context, reg *registry.Registry, cfg Config, opts ...Optio
 		})
 	}
 
-	if cfg.FalkorDB.Addr != "" {
-		// Graph hydration (TraverseAndHydrate) routes by tenant, so it reads
-		// each tenant's rows from its own shard; the live-target resolver
-		// reads projection_state from the tenant's shard too.
-		fk, ferr := falkordb.Open(ctx, falkordb.Config{
-			Addr: cfg.FalkorDB.Addr, Username: cfg.FalkorDB.Username, Password: cfg.FalkorDB.Password,
-			TLSMode: cfg.FalkorDB.TLSMode, CACert: []byte(cfg.FalkorDB.CACert),
-		}, reg, ports.Relational, falkordb.WithLiveTargetResolver(liveGraphResolver(stores.state)))
-		if ferr != nil {
-			_ = stores.Close()
-			return nil, nil, ferr
-		}
-		stores.Falkor = fk
-		ports.Graph = fk
+	if err := openGraph(ctx, cfg, reg, stores, &ports); err != nil {
+		_ = stores.Close()
+		return nil, nil, err
 	}
 
 	if err := openSearch(ctx, cfg, reg, stores, &ports); err != nil {
@@ -432,6 +423,7 @@ type Stores struct {
 	Docs    *postgres.DocStore
 	Redis   *redis.Adapter
 	Falkor  *falkordb.Adapter
+	graph   graphBackend
 	Elastic *elastic.Adapter
 	search  searchBackend
 	// Analytics is the opt-in cross-tenant analytics sink (nil unless
@@ -452,9 +444,16 @@ type Stores struct {
 	shardPG map[string]*postgres.Adapter
 	// state is the tenant-routed projection bookkeeping the engines,
 	// rebuilder and WaitForProjection read through. The concrete type
-	// satisfies StateReader, StateRepo AND AppliedRecorder, which the
-	// various consumers each require a different subset of.
+	// satisfies StateReader, StateRepo, ConditionalStateRepo AND
+	// AppliedRecorder, which the various consumers each require a different
+	// subset of.
 	state routingState
+	// stateCache memoizes projection_state reads briefly and is invalidated
+	// immediately when routingState writes/transitions state.
+	stateCache stateCache
+	// stateFallbackMu serializes routingState's non-CAS fallback when a
+	// shard's ProjectionStateStore does not implement ConditionalStateRepo.
+	stateFallbackMu sync.Mutex
 	// customAppliers are consumer-supplied projection appliers passed in via
 	// Config.CustomAppliers. They are forwarded to all four engine/rebuilder
 	// constructors so live and rebuilt projections stay identical.
@@ -589,8 +588,8 @@ func (s *Stores) Close() error {
 			firstErr = err
 		}
 	}
-	if s.Falkor != nil {
-		if err := s.Falkor.Close(); err != nil {
+	if gb := s.graphAdapter(); gb != nil {
+		if err := gb.Close(); err != nil {
 			firstErr = err
 		}
 	}
@@ -637,34 +636,89 @@ func (s *Stores) Close() error {
 	return firstErr
 }
 
-// cachedState wraps projection_state lookups with a small TTL cache —
-// the engines consult state per consumed EVENT, which must not cost a
-// Postgres round-trip each. 2s staleness only widens the dual-apply
-// window at a rebuild's edges; version gating keeps that safe.
-func cachedState(repo projection.StateRepo, proj string) func(ctx context.Context, tenantID string) (projection.State, error) {
-	type entry struct {
-		st  projection.State
-		exp time.Time
-	}
-	var mu sync.Mutex
-	cache := map[string]entry{}
-	const ttl = 2 * time.Second
+const (
+	stateCacheTTL      = 250 * time.Millisecond
+	stateCacheMaxItems = 1024
+)
 
+type stateCacheEntry struct {
+	st  projection.State
+	exp time.Time
+}
+
+// stateCache memoizes projection_state lookups briefly so engines and read
+// resolvers avoid a Postgres round-trip per event/query, while allowing
+// immediate invalidation when routingState mutates a tenant's state. A per-key
+// generation counter prevents an in-flight read started before invalidate()
+// from populating the cache with stale data.
+type stateCache struct {
+	mu      sync.Mutex
+	entries map[string]stateCacheEntry
+	gen     map[string]uint64
+}
+
+func stateCacheKey(tenantID, proj string) string {
+	return tenantID + "\x00" + proj
+}
+
+func (c *stateCache) get(ctx context.Context, repo projection.StateRepo, tenantID, proj string) (projection.State, error) {
+	if c == nil {
+		return repo.Get(ctx, tenantID, proj)
+	}
+	key := stateCacheKey(tenantID, proj)
+	c.mu.Lock()
+	now := time.Now()
+	if e, ok := c.entries[key]; ok && now.Before(e.exp) {
+		c.mu.Unlock()
+		return e.st, nil
+	}
+	gen := c.gen[key]
+	c.mu.Unlock()
+	st, err := repo.Get(ctx, tenantID, proj)
+	if err != nil {
+		return projection.State{}, err
+	}
+	c.mu.Lock()
+	if c.gen[key] == gen {
+		if c.entries == nil {
+			c.entries = map[string]stateCacheEntry{}
+		}
+		if len(c.entries) >= stateCacheMaxItems {
+			ts := time.Now()
+			for k, e := range c.entries {
+				if !ts.Before(e.exp) {
+					delete(c.entries, k)
+				}
+			}
+		}
+		c.entries[key] = stateCacheEntry{st: st, exp: time.Now().Add(stateCacheTTL)}
+	}
+	c.mu.Unlock()
+	return st, nil
+}
+
+func (c *stateCache) invalidate(tenantID, proj string) {
+	if c == nil {
+		return
+	}
+	key := stateCacheKey(tenantID, proj)
+	c.mu.Lock()
+	if c.gen == nil {
+		c.gen = map[string]uint64{}
+	}
+	c.gen[key]++
+	delete(c.entries, key)
+	c.mu.Unlock()
+}
+
+// cachedState wraps projection_state lookups through sc (or a fresh local
+// cache when sc is nil).
+func cachedState(sc *stateCache, repo projection.StateRepo, proj string) func(ctx context.Context, tenantID string) (projection.State, error) {
+	if sc == nil {
+		sc = &stateCache{}
+	}
 	return func(ctx context.Context, tenantID string) (projection.State, error) {
-		mu.Lock()
-		if e, ok := cache[tenantID]; ok && time.Now().Before(e.exp) {
-			mu.Unlock()
-			return e.st, nil
-		}
-		mu.Unlock()
-		st, err := repo.Get(ctx, tenantID, proj)
-		if err != nil {
-			return projection.State{}, err
-		}
-		mu.Lock()
-		cache[tenantID] = entry{st: st, exp: time.Now().Add(ttl)}
-		mu.Unlock()
-		return st, nil
+		return sc.get(ctx, repo, tenantID, proj)
 	}
 }
 
@@ -673,16 +727,17 @@ func cachedState(repo projection.StateRepo, proj string) func(ctx context.Contex
 // sink, with projection_state bookkeeping and rebuild-aware dual targets.
 // Run one per worker replica (consumer groups scale without election).
 func (s *Stores) GraphEngine(reg *registry.Registry, upcasters *event.UpcasterChain) (*projection.Engine, error) {
-	if s.Redis == nil || s.Falkor == nil || (s.Postgres == nil && s.router == nil) {
-		return nil, fmt.Errorf("fabriq: graph engine needs postgres (or a tenant catalog), redis and falkordb configured")
+	gb := s.graphAdapter()
+	if s.Redis == nil || gb == nil || (s.Postgres == nil && s.router == nil) {
+		return nil, fmt.Errorf("fabriq: graph engine needs postgres (or a tenant catalog), redis and a graph backend configured")
 	}
 	repo := s.state
-	stateFor := cachedState(repo, "graph")
+	stateFor := cachedState(&s.stateCache, repo, "graph")
 	return &projection.Engine{
 		Projection: "graph",
 		Group:      "proj:graph",
 		Source:     s.Redis,
-		Sink:       s.Falkor,
+		Sink:       gb,
 		Applier:    projection.GraphApplier(reg),
 		Upcasters:  upcasters,
 		State:      repo,
@@ -796,13 +851,14 @@ func (s *Stores) AnalyticsReconciler(reg *registry.Registry) (*analytics.Reconci
 // GraphRebuilder assembles the blue-green rebuilder for the graph
 // projection (used by `fabriq rebuild` and tests).
 func (s *Stores) GraphRebuilder(reg *registry.Registry) (*projection.Rebuilder, error) {
-	if s.Falkor == nil || (s.Postgres == nil && s.router == nil) {
-		return nil, fmt.Errorf("fabriq: graph rebuilder needs postgres (or a tenant catalog) and falkordb configured")
+	gb := s.graphAdapter()
+	if gb == nil || (s.Postgres == nil && s.router == nil) {
+		return nil, fmt.Errorf("fabriq: graph rebuilder needs postgres (or a tenant catalog) and a graph backend configured")
 	}
 	return &projection.Rebuilder{
 		Projection: "graph",
 		State:      s.state,
-		Sink:       s.Falkor,
+		Sink:       gb,
 		Applier:    projection.GraphApplier(reg),
 		Snapshot:   routingSnapshot{stores: s},
 		TargetName: registry.GraphNameVersioned,
@@ -818,7 +874,7 @@ func (s *Stores) SearchEngine(reg *registry.Registry, upcasters *event.UpcasterC
 		return nil, fmt.Errorf("fabriq: search engine needs postgres (or a tenant catalog), redis and a search backend configured")
 	}
 	repo := s.state
-	stateFor := cachedState(repo, "search")
+	stateFor := cachedState(&s.stateCache, repo, "search")
 	return &projection.Engine{
 		Projection: "search",
 		Group:      "proj:search",
@@ -862,15 +918,16 @@ func (s *Stores) SearchRebuilder(reg *registry.Registry) (*projection.Rebuilder,
 // GraphReconciler assembles drift detection + repair for the graph
 // projection.
 func (s *Stores) GraphReconciler(reg *registry.Registry) (*projection.Reconciler, error) {
-	if s.Falkor == nil || (s.Postgres == nil && s.router == nil) {
-		return nil, fmt.Errorf("fabriq: graph reconciler needs postgres (or a tenant catalog) and falkordb configured")
+	gb := s.graphAdapter()
+	if gb == nil || (s.Postgres == nil && s.router == nil) {
+		return nil, fmt.Errorf("fabriq: graph reconciler needs postgres (or a tenant catalog) and a graph backend configured")
 	}
 	return &projection.Reconciler{
 		Projection: "graph",
 		Registry:   reg,
-		Include:    func(ent *registry.Entity) bool { return ent.Spec.GraphNode != "" },
+		Include:    func(ent *registry.Entity) bool { return ent.Spec.GraphNode != "" || ent.Spec.GraphEdge != nil },
 		Truth:      s.truthVersions, // tenant-routed to the owning shard
-		Projected:  s.Falkor.AggregateVersions,
+		Projected:  gb.AggregateVersions,
 		Repair:     s.repair, // synthetic event lands on the tenant's shard outbox
 	}, nil
 }
@@ -902,72 +959,34 @@ func (s *Stores) BlobReconciler(grace time.Duration) (*trovestore.BlobReconciler
 }
 
 // liveSearchModelVersion resolves the live search model version through
-// projection_state, with a small TTL cache (same pattern as the graph
-// resolver).
-func liveSearchModelVersion(repo projection.StateRepo) search.ModelVersionResolver {
-	type entry struct {
-		version int
-		exp     time.Time
-	}
-	var mu sync.Mutex
-	cache := map[string]entry{}
-	const ttl = 2 * time.Second
-
+// projection_state, sharing the invalidatable stateCache.
+func liveSearchModelVersion(sc *stateCache, repo projection.StateRepo) search.ModelVersionResolver {
+	stateFor := cachedState(sc, repo, "search")
 	return func(ctx context.Context, tenantID string) (int, error) {
-		mu.Lock()
-		if e, ok := cache[tenantID]; ok && time.Now().Before(e.exp) {
-			mu.Unlock()
-			return e.version, nil
-		}
-		mu.Unlock()
-
-		st, err := repo.Get(ctx, tenantID, "search")
+		st, err := stateFor(ctx, tenantID)
 		if err != nil {
 			return 0, err
 		}
-		v := st.ModelVersion
-		if v < 1 {
-			v = 1
+		if st.ModelVersion < 1 {
+			return 1, nil
 		}
-		mu.Lock()
-		cache[tenantID] = entry{version: v, exp: time.Now().Add(ttl)}
-		mu.Unlock()
-		return v, nil
+		return st.ModelVersion, nil
 	}
 }
 
 // liveGraphResolver resolves a tenant's live graph through
-// projection_state (blue-green pointer), with a small TTL cache so graph
-// reads don't pay a Postgres round-trip each.
-func liveGraphResolver(repo projection.StateRepo) falkordb.TargetResolver {
-	type entry struct {
-		name string
-		exp  time.Time
-	}
-	var mu sync.Mutex
-	cache := map[string]entry{}
-	const ttl = 2 * time.Second
-
+// projection_state (blue-green pointer), sharing the invalidatable stateCache.
+func liveGraphResolver(sc *stateCache, repo projection.StateRepo) falkordb.TargetResolver {
+	stateFor := cachedState(sc, repo, "graph")
 	return func(ctx context.Context, tenantID string) (string, error) {
-		mu.Lock()
-		if e, ok := cache[tenantID]; ok && time.Now().Before(e.exp) {
-			mu.Unlock()
-			return e.name, nil
-		}
-		mu.Unlock()
-
-		st, err := repo.Get(ctx, tenantID, "graph")
+		st, err := stateFor(ctx, tenantID)
 		if err != nil {
 			return "", err
 		}
-		name := st.TargetName
-		if name == "" {
-			name = registry.GraphName(tenantID)
+		if st.TargetName == "" {
+			return registry.GraphName(tenantID), nil
 		}
-		mu.Lock()
-		cache[tenantID] = entry{name: name, exp: time.Now().Add(ttl)}
-		mu.Unlock()
-		return name, nil
+		return st.TargetName, nil
 	}
 }
 
@@ -983,6 +1002,102 @@ func withTailer(t subscribe.Tailer) Option {
 	return func(s *settings) { s.tailer = t }
 }
 
+// graphBackend abstracts FalkorDB, Postgres, and in-memory graph adapters.
+type graphBackend interface {
+	query.GraphQuerier
+	projection.TargetSink
+	Close() error
+	Ping(context.Context) error
+	PingReadiness(context.Context) error
+	AggregateVersions(context.Context, string, *registry.Entity) (map[string]int64, error)
+}
+
+func openGraph(ctx context.Context, cfg Config, reg *registry.Registry, stores *Stores, ports *Ports) error {
+	resolve := liveGraphResolver(&stores.stateCache, stores.state)
+	switch cfg.Graph.Backend {
+	case "memory":
+		mg := memgraph.New(reg, ports.Relational, memgraph.WithLiveTargetResolver(mgResolver(resolve)))
+		stores.graph = mg
+		ports.Graph = mg
+		return nil
+	case "postgres":
+		dsn := cfg.Graph.DSN
+		if dsn == "" {
+			dsn = cfg.Postgres.DSN
+		}
+		if dsn == "" && cfg.primaryGrove != nil {
+			pg, err := pggraph.OpenWithGrove(ctx, cfg.primaryGrove, reg, ports.Relational, pggraph.WithLiveTargetResolver(pgResolver(resolve)))
+			if err != nil {
+				return err
+			}
+			stores.graph = pg
+			ports.Graph = pg
+			return nil
+		}
+		pg, err := pggraph.Open(ctx, pggraph.Config{DSN: dsn}, reg, ports.Relational, pggraph.WithLiveTargetResolver(pgResolver(resolve)))
+		if err != nil {
+			return err
+		}
+		stores.graph = pg
+		ports.Graph = pg
+		return nil
+	case "", "falkordb":
+		if cfg.FalkorDB.Addr == "" {
+			return nil
+		}
+		fk, ferr := falkordb.Open(ctx, falkordb.Config{
+			Addr: cfg.FalkorDB.Addr, Username: cfg.FalkorDB.Username, Password: cfg.FalkorDB.Password,
+			TLSMode: cfg.FalkorDB.TLSMode, CACert: []byte(cfg.FalkorDB.CACert),
+		}, reg, ports.Relational, falkordb.WithLiveTargetResolver(resolve))
+		if ferr != nil {
+			return ferr
+		}
+		stores.Falkor = fk
+		stores.graph = fk
+		ports.Graph = fk
+		return nil
+	default:
+		return fmt.Errorf("fabriq: unsupported graph backend %q", cfg.Graph.Backend)
+	}
+}
+
+func mgResolver(fn falkordb.TargetResolver) memgraph.TargetResolver {
+	return memgraph.TargetResolver(fn)
+}
+
+func pgResolver(fn falkordb.TargetResolver) pggraph.TargetResolver {
+	return pggraph.TargetResolver(fn)
+}
+
+func (s *Stores) graphAdapter() graphBackend {
+	if s.graph != nil {
+		return s.graph
+	}
+	if s.Falkor != nil {
+		return s.Falkor
+	}
+	return nil
+}
+
+// GraphConfigured reports whether any graph backend is configured.
+func (s *Stores) GraphConfigured() bool { return s.graphAdapter() != nil }
+
+// PingGraph probes the configured graph backend with the caller's deadline.
+func (s *Stores) PingGraph(ctx context.Context) error {
+	if g := s.graphAdapter(); g != nil {
+		return g.Ping(ctx)
+	}
+	return ErrStoreNotConfigured
+}
+
+// PingGraphReadiness probes the configured graph backend for readiness.
+func (s *Stores) PingGraphReadiness(ctx context.Context) error {
+	if g := s.graphAdapter(); g != nil {
+		return g.PingReadiness(ctx)
+	}
+	return ErrStoreNotConfigured
+}
+
 // searchBackend keeps native engine selection private while preserving Elastic.
 type searchBackend interface {
 	query.SearchQuerier
@@ -994,7 +1109,7 @@ type searchBackend interface {
 }
 
 func openSearch(ctx context.Context, cfg Config, reg *registry.Registry, stores *Stores, ports *Ports) error {
-	resolver := liveSearchModelVersion(stores.state)
+	resolver := liveSearchModelVersion(&stores.stateCache, stores.state)
 	switch {
 	case len(cfg.OpenSearch.Addrs) > 0:
 		a, err := opensearch.Open(ctx, opensearch.Config{Addrs: cfg.OpenSearch.Addrs, Username: cfg.OpenSearch.Username, Password: cfg.OpenSearch.Password, CAFile: cfg.OpenSearch.CAFile, CACert: []byte(cfg.OpenSearch.CACert)}, reg, opensearch.WithModelVersionResolver(resolver))

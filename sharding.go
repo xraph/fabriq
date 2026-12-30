@@ -206,8 +206,9 @@ func (s *Stores) repair(ctx context.Context, tenantID string, d projection.Drift
 type routingState struct{ stores *Stores }
 
 var (
-	_ projection.StateRepo       = routingState{}
-	_ projection.AppliedRecorder = routingState{}
+	_ projection.StateRepo            = routingState{}
+	_ projection.ConditionalStateRepo = routingState{}
+	_ projection.AppliedRecorder      = routingState{}
 )
 
 // withState runs fn against the tenant's projection bookkeeping — the
@@ -260,9 +261,80 @@ func (r routingState) Get(ctx context.Context, tenantID, proj string) (st projec
 }
 
 func (r routingState) Upsert(ctx context.Context, st projection.State) error {
-	return r.withState(ctx, st.TenantID, func(ctx context.Context, repo shard.ProjectionStateStore) error {
+	err := r.withState(ctx, st.TenantID, func(ctx context.Context, repo shard.ProjectionStateStore) error {
 		return repo.Upsert(ctx, st)
 	})
+	if err == nil && r.stores != nil {
+		r.stores.stateCache.invalidate(st.TenantID, st.Projection)
+	}
+	return err
+}
+
+func (r routingState) TryStartRebuild(ctx context.Context, tenantID, proj string) (prev projection.State, acquired bool, err error) {
+	err = r.withState(ctx, tenantID, func(ctx context.Context, repo shard.ProjectionStateStore) error {
+		if cs, ok := repo.(projection.ConditionalStateRepo); ok {
+			var cerr error
+			prev, acquired, cerr = cs.TryStartRebuild(ctx, tenantID, proj)
+			return cerr
+		}
+		if r.stores != nil {
+			r.stores.stateFallbackMu.Lock()
+			defer r.stores.stateFallbackMu.Unlock()
+		}
+		st, gerr := repo.Get(ctx, tenantID, proj)
+		if gerr != nil {
+			return gerr
+		}
+		if st.Status == "building" {
+			prev = st
+			return nil
+		}
+		building := st
+		building.Status = "building"
+		if uerr := repo.Upsert(ctx, building); uerr != nil {
+			return uerr
+		}
+		prev = st
+		acquired = true
+		return nil
+	})
+	if err == nil && acquired && r.stores != nil {
+		r.stores.stateCache.invalidate(tenantID, proj)
+	}
+	return prev, acquired, err
+}
+
+func (r routingState) CompareAndSwap(ctx context.Context, expected, next projection.State) (swapped bool, err error) {
+	err = r.withState(ctx, expected.TenantID, func(ctx context.Context, repo shard.ProjectionStateStore) error {
+		if cs, ok := repo.(projection.ConditionalStateRepo); ok {
+			var cerr error
+			swapped, cerr = cs.CompareAndSwap(ctx, expected, next)
+			return cerr
+		}
+		if r.stores != nil {
+			r.stores.stateFallbackMu.Lock()
+			defer r.stores.stateFallbackMu.Unlock()
+		}
+		cur, gerr := repo.Get(ctx, expected.TenantID, expected.Projection)
+		if gerr != nil {
+			return gerr
+		}
+		if cur.ModelVersion != expected.ModelVersion || cur.Status != expected.Status || cur.TargetName != expected.TargetName {
+			return nil
+		}
+		if cur.EventVersion > next.EventVersion {
+			next.EventVersion = cur.EventVersion
+		}
+		if uerr := repo.Upsert(ctx, next); uerr != nil {
+			return uerr
+		}
+		swapped = true
+		return nil
+	})
+	if err == nil && swapped && r.stores != nil {
+		r.stores.stateCache.invalidate(expected.TenantID, expected.Projection)
+	}
+	return swapped, err
 }
 
 // routingSnapshot is the projection.Snapshotter seen by the rebuilder: a

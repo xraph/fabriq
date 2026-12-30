@@ -31,3 +31,18 @@ type StateRepo interface {
 	Get(ctx context.Context, tenantID, projection string) (State, error)
 	Upsert(ctx context.Context, s State) error
 }
+
+// ConditionalStateRepo extends StateRepo with atomic compare-and-swap
+// transitions so concurrent rebuilds and finalizers cannot clobber each
+// other's targets or regress projection_state pointers.
+type ConditionalStateRepo interface {
+	StateRepo
+	// TryStartRebuild atomically transitions (tenantID, projection) to
+	// status="building" when it is not already building. When acquired is
+	// false, prev reports the existing building state.
+	TryStartRebuild(ctx context.Context, tenantID, projection string) (prev State, acquired bool, err error)
+	// CompareAndSwap atomically updates (next.TenantID, next.Projection) when
+	// the persisted row still matches expected's (ModelVersion, Status,
+	// TargetName), preserving any newer EventVersion.
+	CompareAndSwap(ctx context.Context, expected, next State) (swapped bool, err error)
+}

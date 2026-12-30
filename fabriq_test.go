@@ -223,6 +223,28 @@ func TestConfig_Validate(t *testing.T) {
 	if err := searchNoES.Validate(); err == nil {
 		t.Fatal("search projection without elasticsearch addresses must fail")
 	}
+
+	graphMem := good
+	graphMem.Projections.Graph = true
+	graphMem.Redis.Addr = "127.0.0.1:6379"
+	graphMem.Graph.Backend = "memory"
+	if err := graphMem.Validate(); err != nil {
+		t.Fatalf("graph projection with memory backend must pass validation: %v", err)
+	}
+
+	graphPG := good
+	graphPG.Projections.Graph = true
+	graphPG.Redis.Addr = "127.0.0.1:6379"
+	graphPG.Graph.Backend = "postgres"
+	if err := graphPG.Validate(); err != nil {
+		t.Fatalf("graph projection with postgres backend must pass validation: %v", err)
+	}
+
+	graphBad := good
+	graphBad.Graph.Backend = "bogus"
+	if err := graphBad.Validate(); err == nil {
+		t.Fatal("invalid graph backend must fail validation")
+	}
 }
 
 // TestConfig_Validate_ShardPins mirrors the shard-list validation: pins are

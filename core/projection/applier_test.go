@@ -399,6 +399,166 @@ func TestGraphApplier_ScopeIDStampedInNodeProps(t *testing.T) {
 	}
 }
 
+type edgeModelWithMeta struct {
+	grove.BaseModel `grove:"table:edges_meta"`
+	ID              string `grove:"id,pk"`
+	TenantID        string `grove:"tenant_id,notnull"`
+	Version         int64  `grove:"version,notnull"`
+	Type            string `grove:"type,notnull"`
+	SourceID        string `grove:"source_id,notnull"`
+	TargetID        string `grove:"target_id,notnull"`
+	Status          string `grove:"status"`
+	Meta            string `grove:"meta"`
+}
+
+func TestGraphApplier_GraphPropsAndEdgeFKPreserved(t *testing.T) {
+	reg := registry.New()
+	reg.MustRegister(registry.EntitySpec{Name: "site", Kind: registry.KindAggregate, Model: (*benchSite)(nil), GraphNode: "Site"})
+	reg.MustRegister(registry.EntitySpec{
+		Name:       "asset",
+		Kind:       registry.KindAggregate,
+		Model:      (*benchAsset)(nil),
+		GraphNode:  "Asset",
+		GraphProps: []string{"name"},
+		Edges:      []registry.EdgeSpec{{Field: "site_id", Rel: "LOCATED_AT", Target: "site"}},
+	})
+	if err := reg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	ap := projection.GraphApplier(reg)
+	env := assetEnvelope(t, registry.VerbUpdated, map[string]any{
+		"id": "A1", "tenant_id": "acme", "version": 7, "name": "Pump",
+		"serial": "SECRET-SN", "site_id": "S1",
+	})
+	env.ScopeID = "proj_Z"
+
+	muts, err := ap.Apply(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := muts[0].(projection.NodeUpsert)
+	if node.Props["name"] != "Pump" {
+		t.Fatalf("allowed prop missing: %+v", node.Props)
+	}
+	if _, leaked := node.Props["serial"]; leaked {
+		t.Fatalf("disallowed prop leaked into GraphNode: %+v", node.Props)
+	}
+	if _, leaked := node.Props["site_id"]; leaked {
+		t.Fatalf("omitted FK column leaked into node props: %+v", node.Props)
+	}
+	if node.Props[registry.ColumnVersion] != int64(7) {
+		t.Fatalf("version prop = %v, want 7", node.Props[registry.ColumnVersion])
+	}
+	if node.Props[registry.ColumnScope] != "proj_Z" {
+		t.Fatalf("scope_id prop = %v, want proj_Z", node.Props[registry.ColumnScope])
+	}
+	// Edge from omitted FK column must still be emitted.
+	if len(muts) != 2 {
+		t.Fatalf("got %d mutations, want 2 (NodeUpsert + EdgeUpsert): %#v", len(muts), muts)
+	}
+	edge, ok := muts[1].(projection.EdgeUpsert)
+	if !ok || edge.Rel != "LOCATED_AT" || edge.ToID != "S1" {
+		t.Fatalf("expected LOCATED_AT edge to S1, got %#v", muts[1])
+	}
+}
+
+func TestGraphApplier_SanitizesNonScalarProps(t *testing.T) {
+	ap := projection.GraphApplier(testRegistry(t))
+	env := assetEnvelope(t, registry.VerbCreated, map[string]any{
+		"id": "A1", "tenant_id": "acme", "version": 1, "name": "Pump",
+		"meta":   map[string]any{"zone": "north", "tier": 2},
+		"tags":   []any{"hot", "critical"},
+		"nested": []any{map[string]any{"k": "v"}},
+		"mixed":  []any{"a", nil, "b"},
+	})
+	muts, err := ap.Apply(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	props := muts[0].(projection.NodeUpsert).Props
+	metaStr, ok := props["meta"].(string)
+	if !ok || metaStr != `{"tier":2,"zone":"north"}` {
+		t.Fatalf("meta = %#v, want compact JSON string", props["meta"])
+	}
+	tags, ok := props["tags"].([]any)
+	if !ok || len(tags) != 2 || tags[0] != "hot" {
+		t.Fatalf("primitive slice should stay preserved, got %#v", props["tags"])
+	}
+	if _, ok := props["nested"].(string); !ok {
+		t.Fatalf("nested slice should be JSON-encoded string, got %#v", props["nested"])
+	}
+	if _, ok := props["mixed"].(string); !ok {
+		t.Fatalf("slice with nil should be JSON-encoded string, got %#v", props["mixed"])
+	}
+}
+
+func TestGraphApplier_DeleteCarriesVersion(t *testing.T) {
+	ap := projection.GraphApplier(testRegistry(t))
+	env := assetEnvelope(t, registry.VerbDeleted, map[string]any{})
+	env.Version = 9
+	muts, err := ap.Apply(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	del, ok := muts[0].(projection.NodeDelete)
+	if !ok || del.Version != 9 {
+		t.Fatalf("muts[0] = %#v, want NodeDelete with Version=9", muts[0])
+	}
+}
+
+func TestGraphApplier_ReifiedEdgeScopeAndEntityMetadata(t *testing.T) {
+	reg := registry.New()
+	reg.MustRegister(registry.EntitySpec{
+		Name:  "edge_link",
+		Kind:  registry.KindAggregate,
+		Model: (*edgeModelWithMeta)(nil),
+		GraphEdge: &registry.GraphEdgeSpec{
+			TypeField: "type", SourceField: "source_id", TargetField: "target_id",
+			SourceLabel: "Node", TargetLabel: "Node", PropFields: []string{"status", "meta"},
+		},
+	})
+	if err := reg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	ap := projection.GraphApplier(reg)
+
+	raw, _ := json.Marshal(map[string]any{
+		"type": "SIMILAR", "source_id": "a", "target_id": "b",
+		"status": "tentative", "meta": map[string]any{"score": 0.9},
+	})
+	env := event.Envelope{
+		ID: event.NewID(), TenantID: "acme", ScopeID: "proj_edge",
+		Aggregate: "edge_link", AggID: "e1", Version: 4, Type: "edge_link.created", Payload: raw,
+	}
+	muts, err := ap.Apply(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ru := muts[0].(projection.RelUpsert)
+	if ru.Entity != "edge_link" {
+		t.Fatalf("RelUpsert.Entity = %q, want edge_link", ru.Entity)
+	}
+	if ru.Props[registry.ColumnScope] != "proj_edge" {
+		t.Fatalf("RelUpsert missing scope_id: %+v", ru.Props)
+	}
+	if _, ok := ru.Props["meta"].(string); !ok {
+		t.Fatalf("RelUpsert meta prop should be JSON string, got %#v", ru.Props["meta"])
+	}
+
+	delEnv := event.Envelope{
+		ID: event.NewID(), TenantID: "acme",
+		Aggregate: "edge_link", AggID: "e1", Version: 5, Type: "edge_link.deleted",
+	}
+	dmuts, err := ap.Apply(delEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd := dmuts[0].(projection.RelDelete)
+	if rd.Entity != "edge_link" || rd.FromLabel != "Node" || rd.ToLabel != "Node" || rd.Version != 5 {
+		t.Fatalf("RelDelete metadata mismatch: %#v", rd)
+	}
+}
+
 func BenchmarkGraphApplier(b *testing.B) {
 	ap := projection.GraphApplier(testRegistry(b))
 	env := assetEnvelope(b, registry.VerbUpdated, map[string]any{
