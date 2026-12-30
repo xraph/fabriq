@@ -100,6 +100,56 @@ func TestClusterOps_SchemaLifecycle(t *testing.T) {
 	// by both having their own fabriq_outbox above.
 }
 
+// TestClusterOps_SchemaModeEmbeddingsMetaIndex checks that migration 0025's
+// guard finds fabriq_embeddings through search_path: a guard that only looked in
+// public would skip the index for every tenant schema and still reach head.
+func TestClusterOps_SchemaModeEmbeddingsMetaIndex(t *testing.T) {
+	superDSN := fabriqtest.StartPostgres(t)
+	ctx := context.Background()
+
+	dbName := databaseOf(t, superDSN)
+	ops := postgres.NewClusterOps(map[string]string{"c1": superDSN})
+	if err := ops.EnsureBootstrap(ctx, "c1", dbName, "fabriq_shared"); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+
+	admin := pgdriver.New()
+	if err := admin.Open(ctx, superDSN); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = admin.Close() }()
+
+	schemas := []string{"tenant_a", "tenant_b"}
+	for _, schema := range schemas {
+		if err := ops.CreateSchema(ctx, "c1", dbName, schema); err != nil {
+			t.Fatalf("create schema %s: %v", schema, err)
+		}
+		if _, err := ops.MigrateSchema(ctx, "c1", dbName, schema, "fabriq_shared"); err != nil {
+			t.Fatalf("migrate schema %s: %v", schema, err)
+		}
+		var n int
+		if err := admin.QueryRow(ctx,
+			`SELECT count(*) FROM pg_indexes
+			 WHERE schemaname = $1 AND tablename = 'fabriq_embeddings' AND indexname = 'fabriq_embeddings_meta_gin'`,
+			schema).Scan(&n); err != nil {
+			t.Fatalf("look up the meta index in %s: %v", schema, err)
+		}
+		if n != 1 {
+			t.Fatalf("%s.fabriq_embeddings has no fabriq_embeddings_meta_gin index", schema)
+		}
+	}
+
+	// One index per tenant schema, none in public or the shared schema.
+	var total int
+	if err := admin.QueryRow(ctx,
+		`SELECT count(*) FROM pg_indexes WHERE indexname = 'fabriq_embeddings_meta_gin'`).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if total != len(schemas) {
+		t.Fatalf("found %d fabriq_embeddings_meta_gin indexes, want %d", total, len(schemas))
+	}
+}
+
 // databaseOf extracts the database name from a postgres DSN.
 func databaseOf(t testing.TB, dsn string) string {
 	t.Helper()
