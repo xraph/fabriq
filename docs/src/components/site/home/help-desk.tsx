@@ -281,7 +281,7 @@ export function HelpDesk({ copy }: { copy: Copy }) {
             })}
           </fieldset>
           <div className="activity">
-            <h3>{copy.activity}</h3>
+            <h2>{copy.activity}</h2>
             <ul>
               {notes.map((note) => (
                 <li

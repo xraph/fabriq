@@ -178,28 +178,26 @@ export default function HomePage() {
               <TotalsDemo copy={next.totals} />
             </Tile>
             <Tile {...next.branch}>
-              <svg
-                className="branch-mini"
-                viewBox="0 0 300 140"
-                role="img"
-                aria-label={next.branch.drawing}
-              >
-                <path d="M8 104H292" />
-                <path
-                  className="branch-path"
-                  d="M70 104C112 104 104 44 150 44H284"
-                />
-                <rect x="65" y="99" width="10" height="10" fill="#f3f2ef" />
-                <rect x="205" y="99" width="10" height="10" fill="#f3f2ef" />
-                <rect x="185" y="39" width="10" height="10" fill="#efb866" />
-                <rect x="255" y="39" width="10" height="10" fill="#efb866" />
-                <text x="150" y="24">
-                  {next.branch.copy}
-                </text>
-                <text x="8" y="134">
-                  {next.branch.live}
-                </text>
-              </svg>
+              <div className="branch-captions">
+                <span>{next.branch.copy}</span>
+                <svg
+                  className="branch-mini"
+                  viewBox="0 32 300 84"
+                  role="img"
+                  aria-label={next.branch.drawing}
+                >
+                  <path d="M8 104H292" />
+                  <path
+                    className="branch-path"
+                    d="M70 104C112 104 104 44 150 44H284"
+                  />
+                  <rect x="65" y="99" width="10" height="10" fill="#f3f2ef" />
+                  <rect x="205" y="99" width="10" height="10" fill="#f3f2ef" />
+                  <rect x="185" y="39" width="10" height="10" fill="#efb866" />
+                  <rect x="255" y="39" width="10" height="10" fill="#efb866" />
+                </svg>
+                <span>{next.branch.live}</span>
+              </div>
             </Tile>
             <Tile {...next.reactions}>
               <ReplayDemo copy={next.reactions} />

@@ -5,7 +5,11 @@ const text =
   "That's one of the things in the next release. It's all merged to main and waiting for a version tag, and v1.10.6 is what you'll get if you install today.";
 
 export const frame: PageFrame = {
-  meta: { title: "Fabriq's next release", description: text },
+  meta: {
+    title: "Fabriq's next release",
+    description:
+      "Rehearse a change before you make it, retry a command safely, or run on Postgres by itself. It's merged to main and comes with the release after v1.10.6.",
+  },
   palette: {
     dyes: ["ochre", "weld", "madder"],
     glow: { horizon: "#ecd7a6", middle: "#4e5f55" },
@@ -172,7 +176,7 @@ export const kit = {
   python: {
     title: "Call it from Python",
     text: [
-      "A small client with no dependencies. It reads, writes, recalls and follows live queries. Your Go service has to serve the routes it calls. Mount <code>gateway.NewHTTPHandler</code> for rows and recall, add <code>forgeext.NewGateway</code> if you want live queries, and put your auth in front of both.",
+      "A small client with no dependencies. It reads, writes, recalls and follows live queries. Your Go service has to serve the routes it calls. Mount <code>gateway.NewHTTPHandler</code> for rows and recall, add <code>forgeext.NewGateway</code> and Redis if you want live queries, and put your auth in front of both.",
     ],
     code: `from fabriq_client import FabriqClient
 

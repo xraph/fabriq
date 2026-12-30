@@ -65,40 +65,38 @@ export default function WhatsNextPage() {
               scene="ridge"
             >
               <Window>
-                <svg
-                  className="branch-drawing"
-                  viewBox="0 0 560 220"
-                  role="img"
-                  aria-label={kit.branch.drawing}
-                >
-                  <path d="M20 160H540" />
-                  <path
-                    className="branch-path"
-                    d="M140 160C210 160 200 74 280 74H520"
-                  />
-                  <rect x="134" y="154" width="12" height="12" />
-                  <rect x="380" y="154" width="12" height="12" />
-                  <rect
-                    className="branch-dot"
-                    x="330"
-                    y="68"
-                    width="12"
-                    height="12"
-                  />
-                  <rect
-                    className="branch-dot"
-                    x="450"
-                    y="68"
-                    width="12"
-                    height="12"
-                  />
-                  <text x="540" y="46" textAnchor="end">
-                    {kit.branch.copy}
-                  </text>
-                  <text x="20" y="196">
-                    {kit.branch.live}
-                  </text>
-                </svg>
+                <div className="branch-captions">
+                  <span>{kit.branch.copy}</span>
+                  <svg
+                    className="branch-drawing"
+                    viewBox="0 56 560 122"
+                    role="img"
+                    aria-label={kit.branch.drawing}
+                  >
+                    <path d="M20 160H540" />
+                    <path
+                      className="branch-path"
+                      d="M140 160C210 160 200 74 280 74H520"
+                    />
+                    <rect x="134" y="154" width="12" height="12" />
+                    <rect x="380" y="154" width="12" height="12" />
+                    <rect
+                      className="branch-dot"
+                      x="330"
+                      y="68"
+                      width="12"
+                      height="12"
+                    />
+                    <rect
+                      className="branch-dot"
+                      x="450"
+                      y="68"
+                      width="12"
+                      height="12"
+                    />
+                  </svg>
+                  <span>{kit.branch.live}</span>
+                </div>
               </Window>
             </Patch>
             <Patch

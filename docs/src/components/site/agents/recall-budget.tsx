@@ -97,11 +97,11 @@ export function RecallBudget({ copy }: { copy: Copy }) {
         </u>
       </div>
       <div className="pane pane-pack">
-        <h3>
+        <h2>
           {rows.length
             ? fill(copy.fits, { count, total: rows.length })
             : copy.none}
-        </h3>
+        </h2>
         <ul className="pack">
           {rows.map(({ name, text, tokens, found, score, fits }) => (
             <li key={name} className={cn(!fits && "left-out")}>

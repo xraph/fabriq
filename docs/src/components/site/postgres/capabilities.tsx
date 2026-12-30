@@ -20,11 +20,11 @@ export function Capabilities({ copy }: { copy: typeof capabilities }) {
         onPress={setAt}
       />
       <div className="pane">
-        <h3>{copy.goHeading}</h3>
+        <h2>{copy.goHeading}</h2>
         <CodeBlock style={{ minHeight: 118 }}>{go}</CodeBlock>
       </div>
       <div className="pane pane-deep">
-        <h3>{copy.sqlHeading}</h3>
+        <h2>{copy.sqlHeading}</h2>
         <CodeBlock style={{ minHeight: 210 }}>{sql}</CodeBlock>
       </div>
       <p className="note muted" role="status">

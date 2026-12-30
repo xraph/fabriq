@@ -46,6 +46,8 @@ html:has(.site) body {
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
   --g: clamp(16px, 2.8vw, 40px);
   flex: 1;
+  /* the bar's height */
+  padding-top: 78px;
   color-scheme: dark;
   background: var(--bg);
   color: var(--ink);
@@ -281,11 +283,31 @@ html:has(.site) body {
   .more {
     margin-top: clamp(28px, 3vw, 44px);
   }
+  main:focus {
+    outline: none;
+  }
+  .skip-link {
+    position: fixed;
+    top: 17px;
+    left: var(--g);
+    z-index: 10;
+  }
+  .skip-link:not(:focus) {
+    clip-path: inset(50%);
+  }
+  /* fixed, not sticky: browsers scroll the page when focus moves inside a sticky bar */
   .topbar {
-    position: sticky;
-    top: 0;
+    position: fixed;
+    inset: 0 0 auto;
     z-index: 9;
     background: var(--bg);
+  }
+  /* a fixed bar is printed on every sheet, over the text */
+  @media print {
+    padding-top: 0;
+    .topbar {
+      position: static;
+    }
   }
   .logo {
     min-height: 44px;
@@ -506,8 +528,11 @@ html:has(.site) body {
     padding: 14px 20px 16px;
     min-height: 158px;
   }
-  .activity h3 {
+  .activity h2 {
     font-size: 14px;
+    font-weight: 500;
+    letter-spacing: -0.012em;
+    line-height: 1.35;
     margin-bottom: 8px;
   }
   .activity li {
@@ -571,7 +596,7 @@ html:has(.site) body {
       background 0.2s,
       color 0.2s;
   }
-  .segmented button:hover {
+  .segmented button:not([aria-pressed="true"]):hover {
     color: var(--ink);
   }
   .segmented [aria-pressed="true"] {
@@ -1389,11 +1414,18 @@ html:has(.site) body {
     stroke-dasharray: 240;
     animation: site-draw 6s var(--ease) infinite;
   }
-  .branch-mini text {
-    font:
-      14px var(--font-instrument),
-      sans-serif;
-    fill: var(--ink);
+  .branch-captions {
+    font-size: 14px;
+    line-height: 1.4;
+  }
+  .window .branch-captions {
+    padding: 16px 20px;
+  }
+  .branch-captions span {
+    display: block;
+  }
+  .branch-captions span:first-child {
+    text-align: right;
   }
 
   .comparison {
@@ -1554,6 +1586,10 @@ html:has(.site) body {
   &[data-motion="off"] * {
     animation-play-state: paused !important;
   }
+  /* these start out invisible, so pausing one would hide what it brings in */
+  &[data-motion="off"] :is(.activity li, .recall tbody tr) {
+    animation: none !important;
+  }
   @media (max-width: 1180px) {
     .desk {
       grid-template-columns: minmax(0, 1fr) 316px;
@@ -1587,6 +1623,8 @@ html:has(.site) body {
       border-bottom: 1px solid var(--line);
       box-shadow: 0 30px 40px -20px #000c;
       font-size: 18px;
+      max-height: calc(100dvh - 78px);
+      overflow-y: auto;
     }
     .nav-links.open a {
       min-height: 50px;
@@ -1816,9 +1854,11 @@ html:has(.site) body {
     display: grid;
     gap: 12px;
   }
-  .pane h3 {
+  .pane :is(h2, h3) {
     font-size: 14px;
     font-weight: 400;
+    letter-spacing: -0.012em;
+    line-height: 1.35;
     color: var(--mute);
   }
   .pane pre {
@@ -2362,18 +2402,9 @@ html:has(.site) body {
   .branch-drawing .branch-dot {
     fill: var(--gold);
   }
-  .branch-drawing text {
-    font:
-      17px var(--font-instrument),
-      sans-serif;
-    fill: var(--ink);
-  }
   @media (max-width: 560px) {
     .quiz-row {
       grid-template-columns: minmax(0, 1fr);
-    }
-    .branch-drawing text {
-      font-size: 23px;
     }
   }
   .segmented button {

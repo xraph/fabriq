@@ -16,17 +16,22 @@ export function SitePage({
 }) {
   return (
     <ClothPalette palette={frame.palette}>
-      <main>{children}</main>
-      <Closing title={frame.closing.title} />
+      <main id="content" tabIndex={-1}>
+        {children}
+        <Closing title={frame.closing.title} />
+      </main>
     </ClothPalette>
   );
 }
 
 export function siteMetadata(slug: string, { meta }: PageFrame): Metadata {
+  const url = slug === "home" ? "/" : `/${slug}`;
   return {
     title: meta.title,
     description: meta.description,
+    alternates: { canonical: url },
     openGraph: {
+      url,
       title: meta.title,
       description: meta.description,
       siteName: site.name,
