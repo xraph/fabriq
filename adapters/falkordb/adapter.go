@@ -392,7 +392,9 @@ func decodeLabelList(v any) []string {
 		if s == "" {
 			return nil
 		}
-		return strings.Fields(s)
+		return strings.FieldsFunc(s, func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		})
 	default:
 		return nil
 	}

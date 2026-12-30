@@ -667,3 +667,30 @@ func TestCypherFor_AdversarialParityFixes(t *testing.T) {
 		t.Fatalf("narrowed unscoped RelDelete must not write wildcard tombstone:\n%s\nparams=%v", rd, rdParams)
 	}
 }
+
+func TestDecodeLabelList_CommaSeparated(t *testing.T) {
+	cases := []struct {
+		name string
+		in   any
+		want []string
+	}{
+		{"comma_space", "[Asset, Pump]", []string{"Asset", "Pump"}},
+		{"comma_nospace", "[Asset,Pump,Valve]", []string{"Asset", "Pump", "Valve"}},
+		{"single", "[Asset]", []string{"Asset"}},
+		{"empty", "[]", nil},
+		{"slice_any", []any{"Asset", "Pump"}, []string{"Asset", "Pump"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decodeLabelList(tc.in)
+			if len(got) != len(tc.want) {
+				t.Fatalf("decodeLabelList(%#v) = %#v, want %#v", tc.in, got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("decodeLabelList(%#v)[%d] = %q, want %q", tc.in, i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
