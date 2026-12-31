@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { ComponentProps, MouseEvent } from "react";
+import { holdAtStart } from "./scrolling";
 
 type SiteLinkProps = Omit<ComponentProps<"a">, "href"> & { href: string };
 type Router = ReturnType<typeof useRouter>;
@@ -49,8 +50,10 @@ function follow(event: MouseEvent<HTMLAnchorElement>, router: Router) {
     router.replace(location.href, { scroll: false });
   }
   const section = document.getElementById(hash.slice(1));
-  if (!hash) window.scrollTo({ top: 0, behavior: "instant" });
-  else if (event.detail > 1) glideAgain(section);
+  if (!hash) {
+    window.scrollTo({ top: 0, behavior: "instant" });
+    holdAtStart();
+  } else if (event.detail > 1) glideAgain(section);
   else section?.scrollIntoView();
 }
 

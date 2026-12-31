@@ -2,6 +2,8 @@ import { RootProvider } from "fumadocs-ui/provider/next";
 import "./global.css";
 import type { Metadata } from "next";
 import { Geist, IBM_Plex_Mono } from "next/font/google";
+import { KeepPlace } from "@/components/site/keep-place";
+import { NOTE_EARLY_INPUT } from "@/components/site/scrolling";
 import { siteUrl } from "@/lib/shared";
 
 const geist = Geist({
@@ -25,7 +27,10 @@ export default function Layout({ children }: LayoutProps<"/">) {
       suppressHydrationWarning
     >
       <body className="flex flex-col min-h-screen">
+        {/* biome-ignore lint/security/noDangerouslySetInnerHtml: it's our own */}
+        <script dangerouslySetInnerHTML={{ __html: NOTE_EARLY_INPUT }} />
         <RootProvider>{children}</RootProvider>
+        <KeepPlace />
       </body>
     </html>
   );
