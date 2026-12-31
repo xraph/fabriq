@@ -9,6 +9,7 @@ import (
 // Tailer is the transport port the hub pumps deltas from (the Redis
 // adapter implements it over change-channel streams; fakes drive it in
 // tests). Tail blocks, delivering every entry after fromID until ctx ends.
+// "$" and "" mean the newest entry when Tail starts reading, looked up once.
 // ReadRange is the catch-up read used for Last-Event-ID resume.
 type Tailer interface {
 	Tail(ctx context.Context, channel, fromID string, deliver func(query.Delta)) error

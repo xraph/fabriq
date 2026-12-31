@@ -83,12 +83,40 @@ func (a *Adapter) PublishToChannel(ctx context.Context, channel string, env even
 	return id, nil
 }
 
+// lookupTimeout is how long go-redis waits for the reply to Tail's XREAD: the
+// one second block plus ten.
+const lookupTimeout = 11 * time.Second
+
+// newestID returns the id of the newest entry on a stream, or "0-0" when the
+// stream is empty or doesn't exist yet. It waits as long as a poll does, since
+// a tail that can sit out a slow Redis shouldn't fail on its first step.
+func (a *Adapter) newestID(ctx context.Context, stream string) (string, error) {
+	newest, err := a.client.WithTimeout(lookupTimeout).XRevRangeN(ctx, stream, "+", "-", 1).Result()
+	if err != nil {
+		return "", err
+	}
+	if len(newest) == 0 {
+		return "0-0", nil
+	}
+	return newest[0].ID, nil
+}
+
 // Tail implements subscribe.Tailer: blocking XREAD on one change channel,
-// delivering every entry after fromID until ctx ends.
+// delivering every entry after fromID until ctx ends. "$" and "" mean the
+// newest entry at the time Tail starts reading.
 func (a *Adapter) Tail(ctx context.Context, channel, fromID string, deliver func(query.Delta)) error {
 	last := fromID
-	if last == "" {
-		last = "$"
+	if last == "" || last == "$" {
+		// Looked up once, never sent to XREAD: Redis resolves "$" anew on every
+		// call, so polling with it skips what is published between two polls.
+		newest, err := a.newestID(ctx, channel)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return translateRedis("tail "+channel, err)
+		}
+		last = newest
 	}
 	for {
 		if err := ctx.Err(); err != nil {
