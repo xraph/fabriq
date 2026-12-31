@@ -72,14 +72,15 @@ func killDatabase(t *testing.T, adminDSN, name string) (restore func()) {
 
 // renameDatabase renames a database that something may still be attached to.
 //
-// Ending the connections first is not enough: TimescaleDB restarts its
-// background worker scheduler within milliseconds, so it can be back before the
-// rename starts. Postgres then waits about five seconds for it to leave and
-// gives up with 55006 (object_in_use). While it waits, though, the rename holds
-// a lock that keeps new backends from attaching, so connections are ended over
-// and over until the rename returns: whatever got in first is ended too, and
-// nothing can replace it. The retry covers a backend that is too slow to exit
-// within Postgres's own wait.
+// Ending the connections first is not enough: TimescaleDB hooks ALTER DATABASE
+// ... RENAME and restarts its background worker scheduler as part of that
+// statement, so the scheduler can attach before the rename takes its lock.
+// Postgres then waits about five seconds for it to leave and gives up with
+// 55006 (object_in_use). While it waits, though, the rename holds a lock that
+// keeps new backends from attaching, so connections are ended over and over
+// until the rename returns: whatever got in first is ended too, and nothing can
+// replace it. The retry covers a backend that is too slow to exit within
+// Postgres's own wait.
 func renameDatabase(t *testing.T, adminDSN, from, to string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
