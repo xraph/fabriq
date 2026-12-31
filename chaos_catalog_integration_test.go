@@ -10,9 +10,13 @@ package fabriq_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/xraph/grove/drivers/pgdriver"
 
 	"github.com/xraph/fabriq"
 	"github.com/xraph/fabriq/adapters/postgres"
@@ -59,16 +63,70 @@ func TestCatalogMode_BootAssertions(t *testing.T) {
 // returns the restore func. Run from a DSN pointing at a DIFFERENT database.
 func killDatabase(t *testing.T, adminDSN, name string) (restore func()) {
 	t.Helper()
-	terminate := func() {
-		fabriqtest.QueryStrings(t, adminDSN,
-			`SELECT COALESCE(pg_terminate_backend(pid)::text, '') FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, name)
-	}
-	terminate()
-	fabriqtest.ApplyDDL(t, adminDSN, []string{
-		`ALTER DATABASE ` + name + ` RENAME TO ` + name + `_dark`})
+	renameDatabase(t, adminDSN, name, name+"_dark")
 	return func() {
-		fabriqtest.ApplyDDL(t, adminDSN, []string{
-			`ALTER DATABASE ` + name + `_dark RENAME TO ` + name})
+		t.Helper()
+		renameDatabase(t, adminDSN, name+"_dark", name)
+	}
+}
+
+// renameDatabase renames a database that something may still be attached to.
+//
+// Ending the connections first is not enough: TimescaleDB restarts its
+// background worker scheduler within milliseconds, so it can be back before the
+// rename starts. Postgres then waits about five seconds for it to leave and
+// gives up with 55006 (object_in_use). While it waits, though, the rename holds
+// a lock that keeps new backends from attaching, so connections are ended over
+// and over until the rename returns: whatever got in first is ended too, and
+// nothing can replace it. The retry covers a backend that is too slow to exit
+// within Postgres's own wait.
+func renameDatabase(t *testing.T, adminDSN, from, to string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	db := pgdriver.New()
+	if err := db.Open(ctx, adminDSN); err != nil {
+		t.Fatalf("open conn to rename %s: %v", from, err)
+	}
+	defer func() { _ = db.Close() }()
+
+	for {
+		renamed := make(chan error, 1)
+		go func() {
+			_, err := db.Exec(ctx, `ALTER DATABASE `+from+` RENAME TO `+to)
+			renamed <- err
+		}()
+
+		err := endConnectionsUntil(ctx, db, from, renamed)
+		if err == nil {
+			return
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55006" {
+			t.Fatalf("rename database %s to %s: %v", from, to, err)
+		}
+		t.Logf("rename database %s to %s: still in use, retrying: %v", from, to, err)
+	}
+}
+
+// endConnectionsUntil ends every connection to the named database, again and
+// again, until done delivers a result, which it returns. If that result is an
+// error, the last failure to end connections comes with it.
+func endConnectionsUntil(ctx context.Context, db *pgdriver.PgDB, name string, done <-chan error) error {
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		_, endErr := db.Exec(ctx,
+			`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, name)
+		select {
+		case err := <-done:
+			if err != nil {
+				return errors.Join(err, endErr)
+			}
+			return nil
+		case <-tick.C:
+		}
 	}
 }
 
