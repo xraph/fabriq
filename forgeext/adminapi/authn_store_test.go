@@ -173,14 +173,15 @@ func TestKeyStore_ListRedactsHash(t *testing.T) {
 }
 
 // TestKeyStore_IssueSession_Expires exercises the session-token path end to
-// end: a short-TTL session resolves as found with a future ExpiresAt right
-// after issue, and a near-immediate-expiry session's ExpiresAt is in the past
-// by the time we check it.
+// end: a session resolves as found with a future ExpiresAt right after issue,
+// and a near-immediate-expiry session's ExpiresAt is in the past by the time we
+// check it. The first session lasts an hour so that a slow machine cannot
+// outlive it between issue and check.
 func TestKeyStore_IssueSession_Expires(t *testing.T) {
 	ctx := context.Background()
 	ks := newKeyStoreDB(t)
 
-	issued, err := ks.IssueSession(ctx, 50*time.Millisecond)
+	issued, err := ks.IssueSession(ctx, time.Hour)
 	if err != nil {
 		t.Fatalf("IssueSession: %v", err)
 	}
